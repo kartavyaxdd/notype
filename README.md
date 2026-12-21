@@ -29,6 +29,13 @@ Brave compatibility and broader desktop verification remain incomplete. See the 
 for implemented features, build instructions and release blockers. The macOS app and
 its build remain independent.
 
+## Windows development
+
+The [Windows desktop client](Windows/README.md) provides native dictation, configurable
+providers, context-aware cleanup, Edit Mode, Typewriter letters and a local run log.
+Build and install instructions and [feature coverage](Windows/PARITY.md) are available
+for the Windows development version.
+
 ## Quick Start
 
 1. Get the app: I hope you reposted! As soon as we hit 500 reposts, I'll DM you the download link.
