@@ -63,9 +63,12 @@ def px(*values):
 
 
 def size_window(window, size, minimum):
-    """Apply a scaled size that still fits the screen at high display scaling."""
-    room = window.winfo_screenwidth() - px(20), window.winfo_screenheight() - px(80)
-    window.geometry("{}x{}".format(*map(min, px(*size), room)))
+    """Apply a scaled size that still fits the screen at high display scaling, in a place where all of it can be seen."""
+    screen = window.winfo_screenwidth(), window.winfo_screenheight()
+    room = screen[0] - px(20), screen[1] - px(80)
+    width, height = map(min, px(*size), room)
+    # Windows' own choice may hang over the bottom. The rest leaves space for the title bar and the taskbar.
+    window.geometry(f"{width}x{height}+{(screen[0] - width) // 2}+{(room[1] - height) // 2}")
     window.minsize(*map(min, px(*minimum), room))
 
 
@@ -234,6 +237,9 @@ def apply(root):
     style.map("TSpinbox", arrowcolor=[])
     style.layout("Bare.TEntry", [("Entry.padding", {"sticky": "nsew", "children": [("Entry.textarea", {"sticky": "nsew"})]})])
     style.configure("Bare.TEntry", background=FIELD, padding=0)
+    style.layout("Title.TEntry", [("Entry.padding", {"sticky": "nsew", "children": [("Entry.textarea", {"sticky": "nsew"})]})])
+    style.configure("Title.TEntry", background=PAGE, fieldbackground=PAGE, foreground=INK, padding=0)
+    style.map("Title.TEntry", foreground=[("disabled", INK)])
     for option, value in (("background", FIELD), ("foreground", INK), ("selectBackground", INK),
                           ("selectForeground", PAGE), ("borderWidth", px(5)), ("relief", "flat"), ("font", (SANS, 10))):
         root.option_add(f"*TCombobox*Listbox.{option}", value)
@@ -246,18 +252,21 @@ def apply(root):
     # Switches: one image per animation step, with and without the keyboard focus ring.
     width, height = px(38, 22)
     root.theme["switch"] = {}
-    for ring in (False, True):
-        frames = root.theme["switch"][ring] = []
+    for prefix, ring in ((prefix, ring) for prefix in SURFACES for ring in (False, True)):
+        ground, lit, knob = (NIGHT, MINT, "#02342e") if prefix else (PAGE, GREEN, "#ffffff")
+        frames = root.theme["switch"][prefix, ring] = []
         for step in range(9):
-            image = rounded(width + px(6), height + px(6), height // 2 + px(3), PAGE, GREEN if ring else None, px(1.5))
-            image.alpha_composite(rounded(width, height, height // 2, mix("#8d8371", GREEN, step / 8)), px(3, 3))
+            image = rounded(width + px(6), height + px(6), height // 2 + px(3), ground, lit if ring else None, px(1.5))
+            image.alpha_composite(rounded(width, height, height // 2, mix("#8d8371", lit, step / 8)), px(3, 3))
             size = height - px(6)
-            image.alpha_composite(rounded(size, size, size // 2, "#ffffff"),
+            image.alpha_composite(rounded(size, size, size // 2, mix("#ffffff", knob, step / 8)),
                                   (px(6) + round((width - height) * step / 8), px(6)))
-            frames.append(photo(image, PAGE))
-    style.layout("Switch.TCheckbutton", [("Checkbutton.label", {"sticky": "nsew"})])
-    style.configure("Switch.TCheckbutton", background=PAGE)
-    style.map("Switch.TCheckbutton", background=[])
+            frames.append(photo(image, ground))
+    for prefix, ground in SURFACES.items():
+        name = prefix + "Switch.TCheckbutton"
+        style.layout(name, [("Checkbutton.label", {"sticky": "nsew"})])
+        style.configure(name, background=ground)
+        style.map(name, background=[])
 
     # Scrollbars and sliders
     thumb = px(6)
@@ -492,9 +501,9 @@ class Switch(ttk.Checkbutton):
     """A keyboard-accessible checkbutton drawn as a sliding switch."""
 
     def __init__(self, parent, variable):
-        self.frames, self.ring = parent._root().theme["switch"], False
+        self.frames, self.ring, self.ground = parent._root().theme["switch"], False, surface(parent)
         self.position = 8 if variable.get() else 0
-        super().__init__(parent, variable=variable, style="Switch.TCheckbutton")
+        super().__init__(parent, variable=variable, style=self.ground + "Switch.TCheckbutton")
         self.paint()
         self.variable, self.cancel = variable, None
         self.trace = variable.trace_add("write", self.slide)
@@ -503,7 +512,7 @@ class Switch(ttk.Checkbutton):
 
     def paint(self, ring=None):
         self.ring = self.ring if ring is None else ring
-        self.configure(image=self.frames[self.ring][self.position])
+        self.configure(image=self.frames[self.ground, self.ring][self.position])
 
     def slide(self, *_):
         if self.cancel:
@@ -585,7 +594,7 @@ class Pages(ttk.Frame):
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.items, self.current = [], None
+        self.items, self.current, self.laid_out = [], None, set()
         self.flow = None  # Runs a page change as a transition.
         self.navigation = None
         self.on_select = lambda page: None
@@ -602,6 +611,7 @@ class Pages(ttk.Frame):
         if page is self.current:
             return
         previous, self.current = self.current, page
+        self.laid_out.add(page)
         focused = self.focus_get_safe()
         if previous is not None:
             if focused is not None and str(focused).startswith(str(previous) + "."):
@@ -614,9 +624,22 @@ class Pages(ttk.Frame):
             self.on_select(page)
             page.place(x=0, y=0, relwidth=1, relheight=1)
         if self.flow and previous is not None:
-            self.flow.run(self.master, change, 1 if self.tabs().index(page) > self.tabs().index(previous) else -1)
+            self.flow.run(self.master, change, 1 if self.tabs().index(page) > self.tabs().index(previous) else -1,
+                          str(previous), str(page))
         else:
             change()
+
+    def prepare(self):
+        """Lay out one page that was never opened, below the current one, so its first visit is quicker. False when none is left."""
+        page = next((page for page in self.tabs() if page not in self.laid_out), None)
+        if page is None:
+            return False
+        self.laid_out.add(page)
+        page.place(x=0, y=0, relwidth=1, relheight=1)
+        page.lower()
+        self.update_idletasks()
+        page.place_forget()
+        return True
 
     def focus_get_safe(self):
         try:
@@ -626,7 +649,7 @@ class Pages(ttk.Frame):
 
 
 class Navigation(tk.Canvas):
-    """A row of page names with a line that glides to the chosen one; arrow keys move it."""
+    """A row of page names with a line under the chosen one; arrow keys move it."""
 
     def __init__(self, parent, pages, group=None):
         """The main row, or the row inside one group."""
@@ -645,7 +668,7 @@ class Navigation(tk.Canvas):
         self.configure(width=x - px(16))
         self.line = self.create_line(0, 0, 0, 0, fill=INK, width=px(3))
         self.ring = self.create_rectangle(0, 0, 0, 0, outline=GREEN, width=px(2), state="hidden")
-        self.current, self.cancel, self.quiet = None, None, False
+        self.current, self.quiet = None, False
         if group is None:
             pages.navigation = self
         self.bind("<Motion>", lambda event: self.point(self.at(event.x)))
@@ -690,18 +713,13 @@ class Navigation(tk.Canvas):
         index = next(number for number, pages in enumerate(self.entries.values()) if page in pages)
         if index == self.current:
             return
-        start, end = self.places[index if self.current is None else self.current], self.places[index]
+        left, right = self.places[index]
         self.current = index
         for number, label in enumerate(self.labels):
             self.itemconfigure(label, font=self.fonts[number == index], fill=INK if number == index else SOFT)
-        self.coords(self.ring, end[0] - px(7), px(2), end[1] + px(7), px(36))
-        if self.cancel:
-            self.cancel()
-
-        def slide(progress):
-            left, right = (a + (b - a) * progress for a, b in zip(start, end))
-            self.coords(self.line, left, px(30), right, px(30))
-        self.cancel = animate(self, 220, slide)
+        self.coords(self.ring, left - px(7), px(2), right + px(7), px(36))
+        self.coords(self.line, left, px(30), right, px(30))
+        self.update_idletasks()  # The click is answered before anything slower begins.
 
 
 def bar_amplitude(level, weight, index, moment):
@@ -769,7 +787,7 @@ class Hero(tk.Canvas):
         self.bars = [self.create_line(0, 0, 0, 0, capstyle="round", fill=FIELD) for _ in REST]
         self.lines = [self.create_text(px(44), 0, anchor="sw", font=font, fill=color) for font, color in (((STRONG, 11), INK), ((SANS, 10), SOFT))]
         self.note = self.create_text(0, 0, anchor="se", justify="right", font=(SANS, 9), fill=SOFT)
-        self.pending = None
+        self.pending = self.drawn = None
         self.bind("<Configure>", lambda _event: self.later())
         for variable in self.variables:
             variable.trace_add("write", lambda *_: self.write())
@@ -795,6 +813,12 @@ class Hero(tk.Canvas):
         if width < px(200):
             return
         room = height - px(52)
+        drawn = width, height, self.verb, *self.shortcut
+        if drawn == self.drawn:
+            self.write()
+            self.draw(self.state)
+            return
+        self.drawn = drawn
         size = round(min(room / 2.02, width * .12))
         words = {"ready": f"{self.verb} it.\n*Say it.*", **WORDS}
         self.photos = {state: ImageTk.PhotoImage(lettering(text, size, accent=GREEN), master=self) for state, text in words.items()}

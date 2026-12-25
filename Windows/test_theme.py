@@ -55,6 +55,39 @@ class OverlayTests(unittest.TestCase):
         self.assertNotEqual(self.overlay.handle, overlay.user32.GetForegroundWindow())
         self.assertIsNotNone(foreground)
 
+    def test_a_kept_background_and_kept_letters_look_like_fresh_ones(self):
+        self.overlay.show(None, Settings())
+        for caption in ("…the lanterns", "", "…come by Monday"):
+            self.overlay.say(caption, False)
+            for _ in range(5):
+                self.overlay.tick(SimpleNamespace(level=.5, started=time.monotonic()))
+                kept = self.overlay.render(1.0).tobytes()
+                self.overlay.ground = None, None
+                overlay.lettering.cache_clear()
+                self.assertEqual(self.overlay.render(1.0).tobytes(), kept)
+
+    def test_live_words_fill_two_lines_and_leave_with_the_recording(self):
+        with patch.object(theme, "motion_enabled", return_value=False):
+            self.overlay.show(None, Settings())
+            words = ("the lanterns by the old harbour gate are lit again " * 4).split()
+            for count in range(1, len(words) + 1):
+                self.overlay.live(" ".join(words[:count]))
+                self.overlay.tick(SimpleNamespace(level=.5, started=time.monotonic()))
+            shown = [word for line in self.overlay.words for word, *_ in line]
+            self.assertEqual((len(self.overlay.words), shown), (2, words[-len(shown):]))
+            self.assertEqual(self.overlay.tall, self.overlay.NOTICE + self.overlay.LINE)
+            limit = self.overlay.WIDE * overlay.scale() * self.overlay.sampling
+            self.assertTrue(all(start + width <= limit for line in self.overlay.words for _, start, width, _ in line))
+            self.overlay.say("We can't hear you")
+            self.assertFalse(self.overlay.reading)  # A problem comes first.
+            self.overlay.say("")
+            self.assertTrue(self.overlay.reading)
+            self.overlay.process()
+            self.overlay.live("too late")
+            self.assertEqual((self.overlay.reading, self.overlay.tall), (False, self.overlay.base))
+            self.overlay.show(None, Settings())
+            self.assertEqual(self.overlay.words, [])
+
     def test_caption_comes_and_goes_while_recording(self):
         self.overlay.show(None, Settings())
         self.overlay.tick()
@@ -134,6 +167,26 @@ class WidgetTests(unittest.TestCase):
         self.root.update_idletasks()
         self.assertLessEqual(self.root.minsize()[0], self.root.winfo_screenwidth())
         self.assertLessEqual(self.root.minsize()[1], self.root.winfo_screenheight())
+
+    def test_the_whole_window_is_on_the_screen_when_it_opens(self):
+        theme.size_window(self.root, (1040, 740), (900, 620))
+        size, left, top = self.root.geometry().split("+")
+        width, height = map(int, size.split("x"))
+        self.assertGreaterEqual(min(int(left), int(top)), 0)
+        self.assertLessEqual(int(left) + width, self.root.winfo_screenwidth())
+        self.assertLessEqual(int(top) + height + theme.px(40), self.root.winfo_screenheight())  # The title bar comes on top.
+
+    def test_unopened_pages_are_laid_out_out_of_sight(self):
+        pages = theme.Pages(self.root)
+        pages.pack(fill="both", expand=True)
+        frames = [theme.ttk.Frame(pages) for _ in range(3)]
+        for index, frame in enumerate(frames):
+            pages.add(frame, f"Page {index}")
+        pages.navigation = theme.Navigation(self.root, pages)
+        pages.select(0)
+        self.assertEqual([pages.prepare() for _ in range(3)], [True, True, False])
+        self.assertIs(pages.current, frames[0])
+        self.assertEqual([frame.winfo_manager() for frame in frames], ["place", "", ""])
 
     def test_hidden_page_gives_up_focus(self):
         pages = theme.Pages(self.root)

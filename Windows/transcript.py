@@ -1,5 +1,6 @@
 """Windows port of the Mac client's deterministic transcript safeguards."""
 
+from difflib import get_close_matches
 import re
 import unicodedata
 
@@ -106,6 +107,7 @@ def invented(raw, cleaned):
 
 LIMITS = r"\b(?:not|never|without|except|unless|only|cannot|\w+n['’]t|none|nothing|avoid(?:s|ed|ing)?|skip(?:s|ped|ping)?|exclud(?:es?|ed|ing)|ignor(?:es?|ed|ing))\b"
 NUMBERS = "zero one two three four five six seven eight nine ten eleven twelve".split()
+VAGUE = {"good", "nice", "better", "best", "cool", "properly", "great", "stuff", "something", "make", "please", "just", "look", "looks"}
 PADDING = {"like", "okay", "ok", "yeah", "basically", "actually", "really", "know", "mean", "kind", "sort", "thing", "want", "need", "also"}
 
 
@@ -125,6 +127,75 @@ def drops_details(raw, cleaned, translated=False):
     kept = {word[:4] for word in normalize(cleaned).split()}
     said = significant_tokens(raw) - PADDING
     return len(said) > 6 and sum(word[:4] in kept for word in said) * 2 < len(said)
+
+
+ADDRESS = re.compile(r"\w+(?:(?: dot | underscore | at |[.@_-])\w+)*(?: dot |\.)[a-z]{2,}\b", re.I)
+
+
+def loses_address(raw, cleaned):
+    """True when part of a spoken email or web address is gone. Small spelling corrections are fine."""
+    if CORRECTED.search(raw):
+        return False
+    written = re.findall(r"[^\W_]+", cleaned.casefold())
+    parts = {part for found in ADDRESS.findall(raw) for part in re.findall(r"[^\W_]+", found.casefold())}
+    return any(not get_close_matches(part, written, 1) for part in parts - {"dot", "underscore", "at", *NUMBERS})
+
+
+# Only used to notice that a model has censored the speaker. English, and Hindi in Latin letters.
+SWEARING = re.compile(r"\b(?:mother|bull|dumb|jack|god|cock)?(fuck|shit|bitch|ass|bastard|cunt|dick|cock|puss|piss|whore|slut|damn|crap|wank|bollocks|twat"
+                      r"|nigg|fag|retard|chut|madarchod|behenchod|bhenchod|bhosdik|gaand|gand|harami|kamin|lauda)"
+                      r"(?:(?:hole|head|face|up|it|got|sucker|e|er|a|ed|ing|in|y|ie|iya|iye|i|u|ty)?s?|es|ies|as|az|ers)\b", re.I)
+
+
+def censored(raw, cleaned):
+    """True when a swear word is gone or was masked, as in "f***"."""
+    if len(re.findall(r"\w\*{2,}|\*{3,}", cleaned)) > len(re.findall(r"\w\*{2,}|\*{3,}", raw)):
+        return True
+    said, kept = ({word.lower() for word in SWEARING.findall(text)} for text in (raw, cleaned))
+    return bool(said - kept) and not CORRECTED.search(raw)
+
+
+# A reply in a conversation with an AI, not a new task. Making those longer would only get in the way.
+REPLIES = re.compile(r"^\W*(?:(?:um|uh|so|well|hey)\W+)*(?:yes|yeah|yep|no|nope|ok|okay|sure|thanks|thank you|great|perfect|nice|cool|wait|hmm|also|and|but|now|why"
+                     r"|haan|nahi|theek)\b|\b(?:go|going|went) back to\b|\b(?:that|this|first|second|third|last|other|previous) (?:one|version)\b"
+                     r"|\byou (?:just |already |still )?(?:did|made|changed|said|forgot|broke|removed|added|wrote|missed)\b", re.I)
+
+
+def wants_strong_prompt(text):
+    words = len(text.split())
+    return words >= 40 or words >= 6 and not REPLIES.search(text)
+
+
+def join_broken_lines(raw, cleaned):
+    """Undo Markdown's line break, two spaces at the end of a line, in the middle of a paragraph. Lists, greetings and spoken breaks stay."""
+    if not re.search(r"\b(?:new|next) (?:line|paragraph)\b", raw, re.I):
+        cleaned = re.sub(r"(?<=[.!?।]) {2,}\n(?=\S)(?![-•*]|\d+[.)])", " ", cleaned)
+    return re.sub(r"[ \t]+$", "", cleaned, flags=re.M)
+
+
+def drop_invented_lead(raw, cleaned):
+    """Leave out a line above a list that nobody said, such as "Here are the steps:"."""
+    lead, _, rest = cleaned.partition("\n")
+    new, counted = invented(raw, lead)
+    made_up = lead.rstrip().endswith(":") and re.match(r"\s*(?:[-•*]|\d+[.)]) ", rest) and len(new) * 2 > len(counted)
+    return rest.strip() if made_up else cleaned
+
+
+def drop_invented_figures(raw, cleaned):
+    """Leave out added lines that state a number nobody said, such as an age or a size."""
+    said = set(re.findall(r"\d+", raw)) | {str(value) for value, word in enumerate(NUMBERS) if re.search(rf"\b{word}\b", raw, re.I)}
+    return "\n".join(line for line in cleaned.splitlines()
+                     if not re.match(r"\s*[-•*] ", line) or set(re.findall(r"\d+", line)) <= said).strip()
+
+
+def weakens_prompt(raw, cleaned):
+    """True when a rewritten prompt lost what was asked for, answered it, or grew out of proportion."""
+    kept = {word[:4] for word in normalize(cleaned).split()}
+    said = significant_tokens(raw) - PADDING - VAGUE
+    corrected = bool(CORRECTED.search(raw))
+    return (drops_details(raw, cleaned) or PREAMBLE.match(cleaned) and not leads_with_preamble(raw)
+            or not corrected and sum(word[:4] in kept for word in said) * 2 < len(said)
+            or len(cleaned.split()) > 70 + 3 * len(raw.split()))
 
 
 def executed_instruction(raw, cleaned, language="", level="Light"):

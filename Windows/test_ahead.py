@@ -34,6 +34,15 @@ class AheadTests(unittest.TestCase):
         self.assertEqual(b"".join(audio for audio, _ in sent), b"".join(chunks))
         self.assertEqual([previous for _, previous in sent], ["", "part 1"])
 
+    def test_someone_who_hardly_pauses_is_still_cut_while_talking(self):
+        recorder = SimpleNamespace(chunks=([LOUD] * 40 + [QUIET] * 4) * 7, rate=16000, microphone=SimpleNamespace(capture=None))
+        heard = []
+        with patch.object(threading.Thread, "start"):
+            ahead = AheadTranscriber(recorder, lambda *_: "words", heard.append)
+            ahead.step()
+        self.assertEqual(heard, ["words"])
+        self.assertLess(ahead.seconds(0, ahead.cut), 27)
+
     def test_quiet_last_words_are_sent(self):
         sent = []
         self.ahead([LOUD] * 160 + [QUIET] * 8 + [SOFT] * 20, lambda audio, _: sent.append(audio) or "x")

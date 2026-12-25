@@ -78,6 +78,7 @@ SPEECH_PROMPT = """Natural speech (extends the self-correction rules above):
 - People change their mind while talking. Output what they ended up meaning, and keep every detail the correction did not replace.
 - "scratch that", "delete that", "strike that" and "never mind that" remove the statement just before them. "scratch that" is often misheard as "scratched that"; treat it the same unless something was really scratched. "scratch all that" and "let me start over" remove everything before them. Never output these phrases.
 - With several corrections in a row, only the last one counts.
+- Keep every swear word, slur and crude word exactly as spoken, in any language. The speaker chose it. Never soften, replace, mask with asterisks, leave out or comment on it.
 - When a sentence is abandoned and begun again, keep only the complete version.
 - "I mean", "make that", "or rather", "sorry" and "no wait" are corrections only when what follows replaces what came before. Keep them when they carry meaning.
 - This applies in every language and in mixed speech, including Hindi "nahi nahi", "matlab" and "ruko".
@@ -105,6 +106,8 @@ REWRITES = (
      "on its own line. Keep every detail, name and number, add no requirement of your own, and do not answer the prompt."),
 )
 
+CONTINUE_PROMPT = """RAW_TRANSCRIPTION is the next part of a longer dictation, and ALREADY_WRITTEN is the end of the text before it. Output only the new part, and never repeat or change ALREADY_WRITTEN. When the new part goes on with a list in ALREADY_WRITTEN, go on in the same list style and numbering. Otherwise write plain sentences that follow on naturally, without a new greeting or introduction."""
+
 SNIPPET_PROMPT = """Markers such as \u27e61\u27e7 stand for text that is filled in later. Keep every marker exactly as written, once, where it was spoken."""
 
 STYLES = {
@@ -131,6 +134,22 @@ AI_PROMPT = """The text is a prompt that the speaker is writing for another AI. 
   "I need a script that reads a CSV.\n- It should skip empty rows.\n- Don't use pandas.\n- Print the total."
 - Example: "Write a welcome email for new members. Keep it under 90 words, mention the free class and don't use emojis." ->
   "Write a welcome email for new members.\n- Keep it under 90 words.\n- Mention the free class.\n- Don't use emojis."
+"""
+
+STRONG_PROMPT = """The text is a prompt that the speaker is dictating for another AI. Rewrite it as the prompt an expert would write to get what the speaker wants. These rules come before any rule about style, minimum edits, cleanup strength or added content:
+- You are not the AI being asked. Never answer the prompt, start the task, offer help or ask the speaker anything.
+- Work out what the speaker is really after. Say that first, in one clear sentence that starts with what to do.
+- Keep every requirement, condition, exception, limit, example, name and number that was spoken. "only", "unless", "except", "do not" and "without" always survive. Keep code, commands, file names, errors and quoted text exactly.
+- Make vague wishes concrete. Replace words such as "good", "nice", "better" or "properly" with what they mean for this kind of task, and add at most three short points an expert would never leave out, such as who it is for, the shape of the result, the cases that usually go wrong, or how to check that it works. Add only points that follow from the task.
+- Never invent facts: no names, numbers, ages, sizes, tools, technologies, file formats, deadlines or preferences that were not spoken. When an important choice was left open, do not make it. Write a line such as "- If the file format is not clear, ask me before you start."
+- Layout: the goal, then an empty line, then one point per line, each starting with "- ". With more than six points, group them under short labels such as "Context:", "Requirements:" and "Result:". Plain text only.
+- Be brief: every line short, no line that repeats another or says the obvious, and at most about three times as long as what was spoken.
+- It is still the speaker talking: "my photos" stays "my photos".
+- Write in the language that was spoken, in the same script. Never translate, and keep mixed languages mixed.
+- Example: "make me a website for my bakery um make it look good and it should have the menu" ->
+  "Build a website for my bakery that makes people want to visit.\n\n- Show the menu clearly, with a section for each kind of item.\n- Give it a warm, appetizing look with large photos and easy-to-read text.\n- Make the address, opening hours and contact details easy to find. Leave clear placeholders for them.\n- It must work well on phones.\n- If you need the menu items or photos, ask me before you start."
+- Example: "fix the login bug it logs people out after like a minute don't touch the signup page" ->
+  "Find and fix the login bug that logs people out after about a minute.\n\n- Find the cause before changing anything, and tell me what it was.\n- Do not touch the signup page.\n- Add a check that shows people stay logged in."
 """
 
 LEVEL_PROMPTS = {
@@ -163,17 +182,20 @@ ASSISTANT_PROMPT = """You carry out one spoken request made to Notype, a writing
 
 FORMAT_PROMPT = """Formatting by intent (this replaces the list rules above):
 - Lay the text out the way the speaker evidently means it, as if they had typed it with care.
-- When the speaker enumerates three or more parallel items, steps or requests, write an introductory line and then a list, one item per line. This includes counting aloud ("one", "two", "first", "second", "next", "and lastly") and announced lists ("a few things", "here is what I need"). Use "1. " for steps, rankings or counted items and "- " for unordered items. Drop only the spoken counters.
+- When the speaker enumerates three or more parallel items, steps or requests, write a list, one item per line. What the speaker said before the first item becomes the line above it. When they said nothing there, start with the list and never make up a line. This includes counting aloud ("one", "two", "first", "second", "next", "and lastly") and announced lists ("a few things", "here is what I need"). Use "1. " for steps, rankings or counted items and "- " for unordered items. Drop only the spoken counters.
+- An announced list ("here is a list", "my shopping list", "I need three things") of three or more items always becomes a list, however short it is, whether or not "and" comes before the last item, and even when the speaker misnames the number of items.
 - Keep one or two items, stories and ordinary explanations as prose.
-- In longer dictation, start a new paragraph, separated by a blank line, when the topic changes. Never split one or two sentences.
+- In longer dictation, start a new paragraph, separated by a blank line, when the topic changes. Never split one or two sentences, except to write a list.
 - Apply spoken layout such as "new line", "new paragraph", "bullet point", "open quote" and "in brackets".
-- Write numbers, times, dates, money, percentages, email addresses and web addresses in their usual written form: "three thirty p m" -> "3:30 PM", "twenty five percent" -> "25%", "wren at example dot com" -> "wren@example.com".
+- Write numbers, times, dates, money, percentages, email addresses and web addresses in their usual written form: "three thirty p m" -> "3:30 PM", "twenty five percent" -> "25%", "wren at example dot com" -> "wren@example.com". Keep the words around an address: "my mail is odalys dot finch at example dot com and the shop is example dot com slash shop" -> "My mail is odalys.finch@example.com and the shop is example.com/shop."
 - Let punctuation follow the delivery: questions end with "?", clear excitement may end with "!".
 - Use plain text only: no headings, bold, code fences or tables.
 - Keep the speaker's own words and order. Never add, summarize, merge or drop items. When unsure, keep prose.
 - Examples of required behavior:
   - "okay for the trip we need three things one the tent two water bottles and three um a first aid kit" -> "For the trip we need three things:
 1. The tent\n2. Water bottles\n3. A first aid kit"
+  - "here is my packing list i want a torch a blanket some rope" -> "Here is my packing list. I want:
+- A torch\n- A blanket\n- Some rope"
   - "can you buy milk and bread on the way home" -> "Can you buy milk and bread on the way home?"
 """
 

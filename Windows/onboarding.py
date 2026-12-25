@@ -19,7 +19,7 @@ from windows_input import Hotkey, get_shortcuts
 
 STEPS = ("Welcome", "API key", "Microphone", "Text insertion", "Window context", "Hold to talk",
          "Tap to toggle", "Paste Again", "Edit Mode", "Vocabulary", "Launch at login",
-         "Recording overlay", "Test dictation", "Ready")
+         "Recording overlay", "Meetings", "Test dictation", "Ready")
 
 
 class Checklist(tk.Canvas):
@@ -188,7 +188,7 @@ class Onboarding:
             self.mic_status.pack(fill="x", pady=px(0, 8))
             self.label("The selected microphone can be changed from General settings at any time.")
         elif name == "Text insertion":
-            self.label("Notype uses Windows Unicode input and UI Automation to deliver your text. Standard desktop applications work directly. For elevated or unsupported controls, use Paste Again or copy the transcript.")
+            self.label("Your text appears where your cursor is, in almost any app. Apps that run as administrator do not allow this. There, copy the text from Notype instead.")
             self.check(self.card(), "Return to the original field", "original_field", "Keep dictation attached to where you started.")
         elif name == "Window context":
             self.label("Context can improve names and technical terms. You choose whether nearby text and screenshots may be sent to your configured model.")
@@ -226,6 +226,13 @@ class Onboarding:
             self.check(card, "Show the recording overlay", "show_overlay")
             card.row("Style").add(theme.combobox(card, self.app.options["overlay_style"], ("Notch", "Pill", "Compact"), state="readonly", width=16))
             self.check(card, "Show recording timer", "show_timer")
+        elif name == "Meetings":
+            self.label("Notype can write the notes for your calls, and tell you before a meeting starts. It never records unless you say so.")
+            card = self.card()
+            self.check(card, "Offer to take notes when a call starts", "detect_calls")
+            row = card.row("Google Calendar", "Choose your calendar there and copy its “Secret address in iCal format”.")
+            row.add(theme.button(card, "Open", lambda: self.app.desk.await_link("https://calendar.google.com/calendar/u/0/r/settings")))
+            self.label("Outlook and other calendars are in Settings, Meetings.")
         elif name == "Test dictation":
             self.label("Use your configured shortcut to dictate a short sentence. Your test result will appear here instead of being sent to another application.")
             card = self.card()

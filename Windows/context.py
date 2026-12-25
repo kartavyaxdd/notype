@@ -50,6 +50,16 @@ def control_fingerprint(pattern, selected_range, uia):
     return hashlib.sha256(f"{offset}:{length}:{full}".encode()).hexdigest()
 
 
+def warm_up():
+    """Ask Windows about the focused field once, because the first time takes a quarter of a second. The answer is not used."""
+    try:
+        import uiautomation as uia
+        with uia.UIAutomationInitializerInThread():
+            uia.GetFocusedControl()
+    except Exception:
+        pass
+
+
 def capture(target, context=False, edit=False, original=False, retain_control=False):
     if not target or focused_target() != target:
         return Snapshot(target)

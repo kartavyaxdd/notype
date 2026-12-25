@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import history
 import letters
+import notes
 import settings
 from branding import app_icon, register_fonts
 from letters import resource_path
@@ -48,11 +49,12 @@ def desktop_smoke(app_class):
         with (patch.object(settings, "FILE", directory / "settings.json"),
               patch.object(history, "DIRECTORY", directory),
               patch.object(letters, "DIRECTORY", directory),
+              patch.object(notes, "DIRECTORY", directory),
               patch.object(sys.modules[app_class.__module__].Microphone, "keep_ready"),
               patch.object(settings.Settings, "load", return_value=settings.Settings(
                   hold="Ctrl+Alt+F24", toggle="Ctrl+Alt+F23", paste="Ctrl+Alt+F22", languages="en, hi",
                   alert_sounds=False, auto_update_checks=False)),
-              patch.object(sys.modules[app_class.__module__], "load_keys", return_value=["", "", ""])):
+              patch.object(sys.modules[app_class.__module__], "load_keys", return_value=[""] * len(settings.KEYS))):
             theme.enable_dpi()
             window = tk.Tk()
             window.withdraw()
@@ -92,6 +94,9 @@ def desktop_smoke(app_class):
             assert (app.settings.vocabulary, app.settings.macros) == ("renlo => Wrenlow", "sign off => Best,\\nWren")
             app.rewrites.open(0)[0].destroy()
             assert app.options["languages"].get() == "en, hi"
+            app.desk.call_started("Zoom")
+            window.update_idletasks()
+            app.desk.prompt.close()
             app.changes = Changes(window, "Tighten", "the big file", "the file", app.beside_overlay, lambda: None)
             window.update_idletasks()
             app.close_changes()

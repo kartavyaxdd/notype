@@ -2,13 +2,14 @@
 
 import ctypes as ct
 from ctypes import wintypes as wt
+from functools import lru_cache
 import math
 import os
 import queue
 import threading
 import time
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 from letters import resource_path
 import theme
@@ -111,8 +112,28 @@ class Spring:
         return self.value
 
 
+def scale():
+    """Everything on the overlay is drawn a little larger than the app's own controls, so it reads from a distance."""
+    return theme.scale * 1.15
+
+
 def between(first, second, amount):
     return first + (second - first) * amount
+
+
+@lru_cache(256)
+def lettering(text, font, anchor):
+    """The drawn words, kept because the same ones are shown for many frames."""
+    left, top, right, bottom = font.getbbox(text, anchor=anchor)
+    left, top = math.floor(left), math.floor(top)
+    mask = Image.new("L", (max(1, math.ceil(right) - left), max(1, math.ceil(bottom) - top)))
+    ImageDraw.Draw(mask).text((-left, -top), text, font=font, fill=255, anchor=anchor)
+    return mask, left, top
+
+
+def write(image, x, y, text, font, fill, anchor="mm"):
+    mask, left, top = lettering(text, font, anchor)
+    image.paste(ImageColor.getrgb(fill), (round(x) + left, round(y) + top), mask)
 
 
 class RecordingOverlay:
@@ -123,10 +144,12 @@ class RecordingOverlay:
     MARGIN = 14
     HOLD = {"done": .8, "error": 1.6, "notice": 3.2}
     NOTICE = 60  # Height with two lines of text
+    LINE, WIDE = 19, 300  # Height and greatest width of a line of live words
 
     def __init__(self, _root):
         self.visible = False
         self.shown = False
+        self.ground = None, None  # The shape of the last frame, and its picture
         self.caption = ""
         self.phase = "recording"
         self.width = self.height = 1
@@ -142,12 +165,12 @@ class RecordingOverlay:
             styles = 0x00080000 | 0x08000000 | 0x00000080 | 0x00000020 | 0x00000008
             self.handle = user32.CreateWindowExW(styles, self.name, "Notype recording", 0x80000000,
                                                  0, 0, self.width, self.height, None, None, self.instance, None)
-        self.sampling = 3 if theme.scale < 1.5 else 2
+        self.sampling = 3 if scale() < 1.5 else 2
         try:
-            self.font, self.large = (ImageFont.truetype(str(resource_path("Fonts/Figtree.ttf")), round(size * theme.scale * self.sampling))
-                                     for size in (12, 17))
+            self.font, self.medium, self.large = (ImageFont.truetype(str(resource_path("Fonts/Figtree.ttf")), round(size * scale() * self.sampling))
+                                     for size in (12, 14, 17))
         except OSError:
-            self.font = self.large = ImageFont.load_default()
+            self.font = self.medium = self.large = ImageFont.load_default()
         self.notices = []
 
     @staticmethod
@@ -189,7 +212,8 @@ class RecordingOverlay:
             self.high.value = self.NOTICE if phase == "notice" else self.tall
             self.wide = Spring(self.widths[phase] * .7, .3, .8)
             self.phase = ""
-        self.caption = ""
+        self.caption, self.problem, self.reading = "", False, False
+        self.words, self.born, self.lines, self.widest, self.roll = [], [], 0, 0, Spring(0, .26)
         self.fit()
         self.bars = [Spring(0, .18 + abs(index - 4) * .015, .88) for index in range(9)]
         self.elapsed = 0
@@ -199,27 +223,54 @@ class RecordingOverlay:
         self.enter(phase)
 
     def breadth(self, font, text):
-        return 44 + font.getlength(text) / theme.scale / self.sampling
+        return 44 + font.getlength(text) / scale() / self.sampling
 
     def fit(self):
         """Make the window large enough for every phase, at its place on the screen."""
-        self.width = round((max(*self.widths.values(), self.wide.value if self.visible else 0) + 2 * self.MARGIN) * theme.scale)
-        self.height = round((max(self.tall, self.high.value) + (1 if self.notch else 2) * self.MARGIN) * theme.scale)
+        self.width = round((max(*self.widths.values(), self.wide.value if self.visible else 0) + 2 * self.MARGIN) * scale())
+        self.height = round((max(self.tall, self.high.value) + (1 if self.notch else 2) * self.MARGIN) * scale())
         self.x = (self.area.left + self.area.right - self.width) // 2
-        self.y = self.area.top if self.notch else self.area.bottom - self.height - round(4 * theme.scale)
+        self.y = self.area.top if self.notch else self.area.bottom - self.height - round(4 * scale())
 
-    def say(self, caption):
+    def say(self, caption, problem=True):
         """Show a line of text below the waveform while recording goes on. An empty line removes it."""
         if not self.visible or self.phase != "recording" or caption == self.caption:
             return
-        self.caption = caption
-        self.tall = self.NOTICE if caption else self.base
-        self.widths["recording"] = max(self.narrow, self.breadth(self.font, caption) if caption else 0)
+        self.caption, self.caption_color, self.problem = caption, "#f0c6a0" if problem else "#a9c9bd", problem
+        self.make_room()
+
+    def live(self, text):
+        """Show the words spoken so far below the waveform, in the last two lines. A later version may correct an earlier one."""
+        if not self.visible or self.phase != "recording":
+            return
+        zoom, now = scale() * self.sampling, time.monotonic()
+        words, space, lines, end = text.split(), self.medium.getlength(" "), [], 0
+        self.born = self.born[:len(words)] + [now] * (len(words) - len(self.born))
+        for word, born in zip(words, self.born):
+            width = self.medium.getlength(word)
+            if not lines or end + width > self.WIDE * zoom:
+                lines.append([])
+                end = 0
+            lines[-1].append((word, end, width, born))
+            end += width + space
+            self.widest = max(self.widest, end / zoom)
+        if len(lines) > max(2, self.lines):  # The older line moves up to make room.
+            self.roll.value, self.roll.speed = 1, 0
+        self.lines, self.words = len(lines), lines[-2:]
+        self.make_room()
+
+    def make_room(self):
+        self.reading = bool(self.words) and not (self.caption and self.problem)  # A problem matters more than the words.
+        if self.reading:
+            self.tall, wanted = self.NOTICE + self.LINE * (len(self.words) - 1), self.widest + 32
+        else:
+            self.tall, wanted = (self.NOTICE, self.breadth(self.font, self.caption)) if self.caption else (self.base, 0)
+        self.widths["recording"] = max(self.narrow, wanted)
         self.fit()
 
     def enter(self, phase):
-        if self.caption and phase != "recording":
-            self.caption, self.tall = "", self.base
+        if (self.caption or self.reading) and phase != "recording":
+            self.caption, self.reading, self.tall = "", False, self.base
         if phase == "leaving":
             self.drawn = self.phase  # What is on the tab rides out with it.
         else:
@@ -239,6 +290,9 @@ class RecordingOverlay:
         """Show the outcome briefly, then leave."""
         if self.visible:
             self.message = message
+            if sent:
+                self.widths["done"] = self.breadth(self.font, message) + 26 if message else 64
+                self.fit()
             self.enter("done" if sent else "error")
 
     def hide(self):
@@ -261,6 +315,7 @@ class RecordingOverlay:
             self.wide.update(self.widths.get(self.phase, self.wide.value), step)
             self.high.update(self.tall, step)
             self.mark.update(1, step)
+            self.roll.update(0, step)
             if self.phase == "processing":
                 place = (27 * self.mark.value - 8) * math.sin((now - self.since) * 4.4)
                 self.slide.speed, self.slide.value = (place - self.slide.value) / max(step, .001), place
@@ -268,7 +323,7 @@ class RecordingOverlay:
                 self.slide.update(0, step)
                 self.melt.update(1, step)
         else:
-            self.present.value, self.mark.value = 0 if leaving else 1, 1
+            self.present.value, self.mark.value, self.roll.value = 0 if leaving else 1, 1, 0
             if self.drawn == "done":
                 self.slide.value, self.melt.value = 0, 1
             self.wide.value, self.high.value = self.widths.get(self.phase, self.wide.value), self.tall
@@ -284,10 +339,8 @@ class RecordingOverlay:
         self.paint(self.render(now), 1.0 if self.notch else min(1.0, max(0.0, self.present.value)))
 
     def render(self, now):
-        zoom = theme.scale * self.sampling
+        zoom = scale() * self.sampling
         size = (round(self.width * self.sampling), round(self.height * self.sampling))
-        image = Image.new("RGBA", size)
-        draw = ImageDraw.Draw(image)
         present, middle = self.present.value, size[0] / 2
         half = self.wide.value * zoom / 2
         tall = self.high.value * zoom
@@ -297,42 +350,75 @@ class RecordingOverlay:
         else:
             bottom = size[1] - (self.MARGIN - (1 - present) * 12) * zoom
             top, radius = bottom - tall, min(tall / 2, 22 * zoom)
-        for spread in range(6, 0, -1):
-            grow = spread * 1.6 * zoom
-            draw.rounded_rectangle((middle - half - grow, top - grow + 2 * zoom, middle + half + grow, bottom + grow + 2 * zoom),
-                                   radius + grow, fill=(20, 18, 14, 9 * (7 - spread)))
         face = "#000000" if self.notch else "#1f1e1b"
-        draw.rounded_rectangle((middle - half, top, middle + half, bottom), radius, fill=face)
+        shape = size, zoom, face, *map(round, (half, top, bottom, radius))
+        if self.ground[0] != shape:  # It stands still most of the time, and its shadow is the slowest part.
+            self.ground = shape, self.draw_ground(*shape)
+        image = self.ground[1].copy()
+        draw = ImageDraw.Draw(image)
         center = bottom - tall / 2
         appear = min(1.0, max(0.0, self.mark.value))
         fading = max(0.0, 1 - appear * 1.6)
         if self.drawn == "recording":
-            if self.caption:
-                draw.text((middle, center + 14 * zoom), self.caption, font=self.font, fill=mix(face, "#f0c6a0", appear), anchor="mm")
+            if self.reading:
+                self.draw_words(image, middle - half, bottom - tall, half * 2, bottom, zoom, now, face)
+                center = bottom - tall + 20 * zoom
+            elif self.caption:
+                write(image, middle, center + 14 * zoom, self.caption, self.font, mix(face, self.caption_color, appear))
                 center -= 10 * zoom
             self.draw_wave(draw, middle, center, zoom)
             if self.timer:
-                self.draw_timer(draw, middle, half, center, zoom, now, appear, face)
+                self.draw_timer(image, draw, middle, half, center, zoom, now, appear, face)
         elif self.drawn in ("processing", "done"):
             if self.before == "recording" and fading:  # The voice settles into the rail.
                 self.draw_wave(draw, middle, center, zoom, mix(face, self.CREAM, fading))
                 if self.timer:
-                    self.draw_timer(draw, middle, half, center, zoom, now, fading, face)
-            self.draw_carriage(draw, middle, center, zoom, appear, face)
+                    self.draw_timer(image, draw, middle, half, center, zoom, now, fading, face)
+            words = self.message if self.drawn == "done" else ""
+            solid = min(1.0, max(0.0, self.melt.value))
+            left = (half - 22 * zoom) * solid if words else 0
+            if self.drawn == "done" and .14 < now - self.since < .6 and self.phase == "done" and theme.motion_enabled():
+                self.draw_spark(draw, middle - left, center, zoom, (now - self.since - .14) / .46, face)
+            self.draw_carriage(draw, middle - left, center, zoom, appear, face)
+            if words and solid > .9:  # The tick has left the place where they appear.
+                write(image, middle + 11 * zoom, center, words, self.font, mix(face, "#d8efe0", (solid - .9) / .1))
         elif self.drawn == "error":
-            draw.text((middle, center), self.message, font=self.font, fill=mix(face, "#f0b8ae", appear), anchor="mm")
+            write(image, middle, center, self.message, self.font, mix(face, "#f0b8ae", appear))
         elif self.drawn == "notice":
-            draw.text((middle, center - 11 * zoom), self.title, font=self.font, fill=mix(face, "#6fc6a9", appear), anchor="mm")
-            draw.text((middle, center + 10 * zoom), self.text, font=self.large, fill=mix(face, self.CREAM, appear), anchor="mm")
-        return image.resize((self.width, self.height), Image.Resampling.BOX)
+            write(image, middle, center - 11 * zoom, self.title, self.font, mix(face, "#6fc6a9", appear))
+            write(image, middle, center + 10 * zoom, self.text, self.large, mix(face, self.CREAM, appear))
+        return image.convert("RGBa").reduce(self.sampling)  # Layered windows need premultiplied color.
 
-    def draw_timer(self, draw, middle, half, center, zoom, now, appear, face):
+    @staticmethod
+    def draw_ground(size, zoom, face, half, top, bottom, radius):
+        """The black shape and its shadow."""
+        image, middle = Image.new("RGBA", size), size[0] / 2
+        draw = ImageDraw.Draw(image)
+        for spread in range(6, 0, -1):
+            grow = spread * 1.6 * zoom
+            draw.rounded_rectangle((middle - half - grow, top - grow + 2 * zoom, middle + half + grow, bottom + grow + 2 * zoom),
+                                   radius + grow, fill=(20, 18, 14, 9 * (7 - spread)))
+        draw.rounded_rectangle((middle - half, top, middle + half, bottom), radius, fill=face)
+        return image
+
+    def draw_words(self, image, left, top, wide, bottom, zoom, now, face):
+        """Each new word lights up in mint and settles. A word waits until the growing tab has room for it."""
+        for row, line in enumerate(self.words):
+            y = top + (44 + self.LINE * (row + self.roll.value)) * zoom
+            room = min(1.0, max(0.0, (bottom - y - 7 * zoom) / (6 * zoom)))
+            older = row < len(self.words) - 1
+            for word, start, width, born in line:
+                if start + width + 22 * zoom <= wide and room:
+                    fresh = max(0.0, 1 - (now - born) / .45) if theme.motion_enabled() else 0
+                    color = mix("#a9c9bd" if older else self.CREAM, "#6fe0b8", fresh)
+                    write(image, left + 14 * zoom + start, y, word, self.medium, mix(face, color, round(room, 1)), "lm")
+
+    def draw_timer(self, image, draw, middle, half, center, zoom, now, appear, face):
         # The Mac power light, breathing while Notype listens.
         breath = .72 + .28 * math.sin(now * 3.4) if theme.motion_enabled() else 1
         x, dot = middle - half + 17 * zoom, 3.4 * zoom
         draw.ellipse((x - dot, center - dot, x + dot, center + dot), fill=mix(face, "#4fc79e", breath * appear))
-        draw.text((middle + half - 14 * zoom, center), f"{self.elapsed // 60}:{self.elapsed % 60:02d}",
-                  font=self.font, fill=mix(face, self.CREAM, appear), anchor="rm")
+        write(image, middle + half - 14 * zoom, center, f"{self.elapsed // 60}:{self.elapsed % 60:02d}", self.font, mix(face, self.CREAM, appear), "rm")
 
     def draw_wave(self, draw, middle, center, zoom, color=CREAM):
         low, high = 3.5, self.base * .56
@@ -340,6 +426,15 @@ class RecordingOverlay:
             x = middle + (index - 4) * 6 * zoom
             half = (low + (high - low) * min(1.0, max(0.0, bar.value))) / 2 * zoom
             draw.rounded_rectangle((x - 1.6 * zoom, center - half, x + 1.6 * zoom, center + half), 1.6 * zoom, fill=color)
+
+    def draw_spark(self, draw, middle, center, zoom, progress, face):
+        """Short strokes that fly from the tick the moment the words land."""
+        out, color = 1 - (1 - progress) ** 3, mix("#6fc6a9", face, progress)
+        for index in range(8):
+            turn = math.pi / 4 * index + .39
+            near, far = (8 + 4 * out) * zoom, (9 + 6 * min(1, out * 1.25)) * zoom
+            draw.line((middle + near * 1.25 * math.cos(turn), center + near * .72 * math.sin(turn),
+                       middle + far * 1.25 * math.cos(turn), center + far * .72 * math.sin(turn)), fill=color, width=max(1, round(1.5 * zoom * (1 - progress * .6))))
 
     def draw_carriage(self, draw, middle, center, zoom, appear, face):
         """The Mac processing indicator, a walnut capsule travelling along the typewriter rail. Once done, it bends into a tick."""
@@ -378,8 +473,7 @@ class RecordingOverlay:
             return
         previous = gdi32.SelectObject(memory, bitmap)
         try:
-            red, green, blue, alpha = image.convert("RGBa").split()  # Layered windows need premultiplied color.
-            data = Image.merge("RGBA", (blue, green, red, alpha)).tobytes()
+            data = image.tobytes("raw", "BGRa")
             ct.memmove(bits, data, len(data))
             destination = wt.POINT(self.x, self.y)
             source = wt.POINT(0, 0)
@@ -451,7 +545,7 @@ class LiveOverlay:
                 user32.DispatchMessageW(ct.byref(message))
 
     def __getattr__(self, name):
-        if name in ("show", "say", "process", "finish", "hide", "notice"):
+        if name in ("show", "say", "live", "process", "finish", "hide", "notice"):
             return lambda *arguments: self.requests.put((name, arguments))
         return getattr(self.overlay, name)
 

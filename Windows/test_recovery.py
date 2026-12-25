@@ -5,6 +5,7 @@ import queue
 from pathlib import Path
 import random
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
@@ -41,7 +42,7 @@ class Harness(unittest.TestCase):
         self.addCleanup(COOLDOWNS.clear)
         self.target, self.typed = HERE, []
         self.app = notype = app.Notype.__new__(app.Notype)
-        for name in ("root", "tray", "record_button", "overlay", "audio_mute", "runlog", "typewriter", "clipboard", "hotkey",
+        for name in ("root", "tray", "record_button", "overlay", "audio_mute", "media_volume", "runlog", "typewriter", "clipboard", "hotkey",
                      "transcript", "history_list", "wave", "status", "detail", "refresh_runs", "watch_corrections", "stop_playback"):
             setattr(notype, name, MagicMock())
         notype.overlay.notices = []
@@ -51,7 +52,7 @@ class Harness(unittest.TestCase):
         notype.typewriter.focused_editor.return_value = None
         notype.typewriter.parent.winfo_viewable.return_value = False
         notype.settings = Settings(voice_profile=False, learn_corrections=False, alert_sounds=False)
-        notype.keys = [Value("main-key"), Value(), Value("backup-key")]
+        notype.keys = [Value("main-key"), Value(), Value("backup-key"), Value(), Value()]
         notype.messages = queue.Queue()
         notype.microphone = Microphone()
         for name in ("instance", "recorder", "active", "current", "waiting", "preview", "watcher", "writer_target", "original_control",
@@ -90,6 +91,59 @@ class Harness(unittest.TestCase):
 
     def notices(self):
         return self.app.overlay.notices
+
+
+class StatusTests(Harness):
+    def test_a_slow_tray_never_holds_up_the_notch_and_ends_up_right(self):
+        gate, order = threading.Event(), []
+        class Tray:
+            icon = None
+            def __setattr__(self, name, value):
+                gate.wait(5)
+                order.append((name, value))
+                object.__setattr__(self, name, value)
+        self.app.tray = Tray()
+        self.app.set_status("Listening", "", "recording")
+        self.app.set_status("Ready to dictate", "")
+        self.app.status.set.assert_called_with("Ready to dictate")
+        self.assertEqual(order, [])
+        gate.set()
+        app.TRAY.submit(int).result(5)
+        self.assertEqual((self.app.tray.icon, self.app.tray.title), (app.tray_image("ready"), "Notype — Ready to dictate"))
+
+
+class LiveWordsTests(Harness):
+    def test_the_live_words_stop_with_the_recording(self):
+        for end in (lambda: self.app.finish(), lambda: self.app.cancel()):
+            live = self.record().live = MagicMock()
+            with patch("pipeline.transcribe", return_value="the words"), patch("pipeline.cleanup", return_value="The words."):
+                end()
+                self.settle()
+            live.cancel.assert_called_once()
+
+    def test_the_switch_works_in_the_middle_of_a_dictation(self):
+        self.app.live_switch, self.app.options = Value(False), {"live_words": Value()}
+        self.app.settings = Settings(live_words="Google", live_service="", languages="en")
+        self.app.keys[4].set("synthetic-key")
+        self.app.save_now = lambda **changes: setattr(self.app, "settings", app.replace(self.app.settings, **changes))
+        recorder = self.record()
+        first = recorder.live = MagicMock()
+        self.app.switch_live_words()
+        first.cancel.assert_called_once()
+        self.app.overlay.live.assert_called_with("")
+        self.assertEqual((recorder.live, self.app.settings.live_words, self.app.settings.live_service), (None, "Off", "Google"))
+        self.app.live_switch.set(True)
+        with patch.object(app, "LiveWords") as started:
+            self.app.switch_live_words()
+        self.assertIs(recorder.live, started.return_value)
+        self.assertEqual((started.call_args.args[0].name, self.app.options["live_words"].get()), ("Google", "Google"))
+        self.assertIs(self.app.recorder, recorder)  # The dictation itself goes on.
+
+    def test_the_switch_never_picks_a_service_for_the_user(self):
+        self.app.live_switch, self.app.tabs, self.app.advanced_page = Value(True), MagicMock(), "advanced"
+        self.app.switch_live_words()
+        self.assertEqual((self.app.settings.live_words, self.app.live_switch.get()), ("Off", False))
+        self.app.tabs.select.assert_called_with("advanced")
 
 
 class RetryTests(Harness):
@@ -394,6 +448,15 @@ class MicrophoneTests(unittest.TestCase):
         capture.bytes_recorded = 5 * 32000
         self.assertEqual(app.Notype.recording_note(capture), "")
 
+    def test_the_overlay_shows_the_latest_words_but_a_problem_comes_first(self):
+        notype, capture = app.Notype.__new__(app.Notype), Capture(None, 16000, 10_000_000)
+        self.assertEqual(notype.caption_for(capture), ("", False))
+        notype.heard(capture, "Please bring the paper lanterns to the hall by Monday")
+        self.assertEqual(notype.caption_for(capture), (notype.caption[1], False))
+        self.assertTrue(notype.caption[1].startswith("…") and notype.caption[1].endswith("by Monday") and len(notype.caption[1]) < 40)
+        self.assertEqual(notype.caption_for(Capture(None, 16000, 10_000_000))[0], "")  # Another recording
+        capture.bytes_recorded = 3 * 32000
+        self.assertEqual(notype.caption_for(capture), ("We can't hear you", True))
 
     def stream(self, microphone):
         microphone.stream, microphone.rate, microphone.setting = MagicMock(), 16000, "Default"

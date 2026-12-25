@@ -14,7 +14,9 @@ import wave
 import sounddevice as sd
 
 from ahead import QUIET, loudness
+from endpoints import Speaker
 from provider import wav_bytes
+import sounds
 
 
 SILENCE_SECONDS = 2.8  # The warning is on screen within three seconds.
@@ -78,7 +80,7 @@ class Capture:
         self.overflow = False
         self.level = 0.0
         self.started = time.monotonic()
-        self.realtime = None
+        self.realtime = self.live = None  # Both get the sound while it is recorded: one for the text, one to show words.
         self.limit_bytes = limit_bytes
         self.bytes_recorded = 0
         self.limited = False
@@ -273,15 +275,16 @@ class Microphone:
             capture.level = min(1.0, level / 8192)
             if not capture.heard:
                 capture.listen(level, len(pcm))
-            if capture.realtime:
-                capture.realtime.append(pcm)
+            for session in (capture.realtime, capture.live):
+                if session:
+                    session.append(pcm)
 
-    def attach_realtime(self, capture, session):
+    def attach_realtime(self, capture, session, use="realtime"):
         with self.lock:
             if self.capture is capture:
                 for chunk in capture.chunks:
                     session.append(chunk)
-                capture.realtime = session
+                setattr(capture, use, session)
 
     def end(self, capture):
         """Switch the microphone off in the background: that takes a moment, and the text should not wait for it."""
@@ -313,8 +316,9 @@ class Microphone:
             capture, self.capture = self.capture, None
             stream, self.stream = self.stream, None
             self.running = False
-        if capture and capture.realtime:
-            capture.realtime.cancel()
+        for session in (capture.realtime, capture.live) if capture else ():
+            if session:
+                session.cancel()
         self.release(stream, stuck)
 
     @staticmethod
@@ -429,18 +433,17 @@ class AudioPlayer:
             AudioPlayer.playing -= 1
 
 
-def alert(volume, ending=False):
-    if not volume:
-        return
-    def play():
-        frequency = 600 if ending else 880
-        rate = 16000
-        count = int(rate * 0.075)
-        amplitude = 3800 * volume / 100
-        samples = array("h", (int(amplitude * math.sin(2 * math.pi * frequency * i / rate) *
-                                  math.sin(math.pi * i / count)) for i in range(count)))
-        try:
-            winsound.PlaySound(wav_bytes(samples.tobytes(), rate), winsound.SND_MEMORY)
-        except RuntimeError:
-            pass
-    threading.Thread(target=play, daemon=True).start()
+def play_slowly(pcm):
+    try:
+        winsound.PlaySound(wav_bytes(pcm, sounds.RATE), winsound.SND_MEMORY)
+    except RuntimeError:
+        pass
+
+
+SPEAKER = Speaker(play_slowly)
+
+
+def alert(volume, name="down"):
+    """Play one of Notype's sounds without waiting for it."""
+    if volume:
+        SPEAKER.play(sounds.pcm(name, volume))

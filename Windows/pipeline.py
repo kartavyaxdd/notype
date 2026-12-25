@@ -12,10 +12,12 @@ import dictionary
 import filenames
 from languages import better, listed
 from letters import block_text, compose
+from overflow import UPLOAD
 from prompts import tone
 from provider import BASE_URL, ProviderError, cleanup, summarize_context, transcribe
 from routing import Route, fill_snippets, hold_snippets, macro_text, route_transcript, split_submit
 from settings import OLD_LEVELS
+from transcript import wants_strong_prompt
 
 CONTEXT_WAIT = .25  # Seconds to wait for a screenshot summary once the speech is transcribed.
 VOCABULARY_SENT = 300  # The newest terms. The whole list is still applied on this PC, whatever its length.
@@ -24,9 +26,14 @@ COOLDOWNS = {}
 COOLDOWN_LOCK = threading.Lock()
 
 
-def cooling_down(base, model):
+def resting(base, model):
+    """Seconds until a service that was down or over its limit is asked first again."""
     with COOLDOWN_LOCK:
-        return COOLDOWNS.get((base, model), 0) > time.monotonic()
+        return max(0, COOLDOWNS.get((base, model), 0) - time.monotonic())
+
+
+def cooling_down(base, model):
+    return resting(base, model) > 0
 
 
 def cool_down(base, model, error):
@@ -52,6 +59,8 @@ class Result:
     pieces: list | None = None
     rewrite: str = ""  # The saved rewrite that made this text.
     spoken: str = ""  # The words before cleanup, without any spoken command to Notype.
+    uncleaned: bool = False  # No service could clean it.
+    stronger: bool = False  # A loosely spoken request became a full prompt.
 
 
 class PipelineFailure(ProviderError):
@@ -60,12 +69,21 @@ class PipelineFailure(ProviderError):
         self.raw = raw
 
 
-def speech_to_text(audio, settings, key, previous="", backup_key=""):
+def groq_spares(settings):
+    """Groq counts each model's daily requests apart, so its other models take over with the same key. Off without a fallback model."""
+    if settings.cleanup_url != BASE_URL or not settings.fallback_model.strip():
+        return []
+    return [model for model in ("openai/gpt-oss-20b", "openai/gpt-oss-120b") if model not in (settings.cleanup_model, settings.fallback_model)]
+
+
+def speech_to_text(audio, settings, key, previous="", backup_key="", spares=()):
     limit = settings.max_audio_mb * 1_000_000  # For each upload, not for the recording.
+    if spares and limit > UPLOAD:
+        limit = UPLOAD
     if len(audio) > limit:
         text = ""
         for part in split(audio, limit):
-            text = f"{text} {speech_to_text(part, settings, key, text[-200:] or previous, backup_key)}".strip()
+            text = f"{text} {speech_to_text(part, settings, key, text[-200:] or previous, backup_key, spares)}".strip()
         return text
     hint = " ".join(f"{dictionary.spelling_hint(settings.vocabulary)}. {previous}".split()).strip(". ")
     # Bytes per second are in the WAV header. Uploading and transcribing both take longer for longer recordings.
@@ -76,8 +94,8 @@ def speech_to_text(audio, settings, key, previous="", backup_key=""):
         services.append((settings.backup_url, settings.backup_model, backup_key))
     elif settings.transcription_url == BASE_URL and settings.transcription_model in SPARE_MODELS:
         services.append((BASE_URL, SPARE_MODELS[settings.transcription_model], key))
-    if cooling_down(*main):
-        services.reverse()
+    services += [(spare.speech_url, spare.speech_model, spare.key) for spare in spares]
+    services.sort(key=lambda service: resting(*service[:2]))
     failure = None
     for position, (url, model, secret) in enumerate(services):
         waiting = min(120, patience) if position < len(services) - 1 else max(60, patience)
@@ -87,8 +105,9 @@ def speech_to_text(audio, settings, key, previous="", backup_key=""):
             if (url, model) == main:
                 if len(services) == 1 or not error.unavailable:
                     raise
-                cool_down(url, model, error)
                 failure = error
+            if error.unavailable:
+                cool_down(url, model, error)
             failure = failure or error
     raise failure
 
@@ -108,9 +127,9 @@ def in_a_spoken_language(audio, key, url, model, spoken, hint, timeout):
     return text
 
 
-def process_request(audio, settings, speech_key, cleanup_key, snapshot, realtime_text=None, backup_key=""):
+def process_request(audio, settings, speech_key, cleanup_key, snapshot, realtime_text=None, backup_key="", spares=()):
     """A spoken request to Notype itself. Returns (raw, action); nothing is inserted or sent."""
-    raw = dictionary.apply((realtime_text or speech_to_text(audio, settings, speech_key, backup_key=backup_key)).strip(), settings.vocabulary)
+    raw = dictionary.apply((realtime_text or speech_to_text(audio, settings, speech_key, backup_key=backup_key, spares=spares)).strip(), settings.vocabulary)
     try:
         return raw, assistant.decide(raw, settings, cleanup_key, snapshot) if raw else None
     except ProviderError as error:
@@ -118,17 +137,24 @@ def process_request(audio, settings, speech_key, cleanup_key, snapshot, realtime
 
 
 def process_audio(audio, settings, speech_key, cleanup_key, snapshot, preference, apps=(), realtime_text=None,
-                  typewriter=False, backup_key=""):
-    raw = realtime_text if realtime_text else speech_to_text(audio, settings, speech_key, backup_key=backup_key)
+                  typewriter=False, backup_key="", spares=(), draft=None):
+    raw = realtime_text if realtime_text else speech_to_text(audio, settings, speech_key, backup_key=backup_key, spares=spares)
     if typewriter and not (settings.edit_mode and snapshot.selected):
         pieces = compose(raw, settings, cleanup_key)
         return Result("\n\n".join(block_text(piece) for piece in pieces), raw, snapshot, pieces=pieces)
-    return process_text(raw, settings, cleanup_key, snapshot, preference, apps)
+    if draft and realtime_text and (written := draft.finish(raw, snapshot)):
+        return written
+    return process_text(raw, settings, cleanup_key, snapshot, preference, apps, spares)
 
 
-def process_text(raw, settings, key, snapshot, preference, apps=()):
-    level = (settings.place_levels.get(snapshot.place) or settings.cleanup_level if preference == "Global"
-             else OLD_LEVELS.get(preference, preference))
+def chosen_level(settings, snapshot, preference):
+    return (settings.place_levels.get(snapshot.place) or settings.cleanup_level if preference == "Global"
+            else OLD_LEVELS.get(preference, preference))
+
+
+def process_text(raw, settings, key, snapshot, preference, apps=(), spares=(), before=""):
+    """before is the end of the text this one follows, when a long dictation is written in parts."""
+    level = chosen_level(settings, snapshot, preference)
     edit = settings.edit_mode and bool(snapshot.selected)
     text = dictionary.apply(raw.strip(), settings.vocabulary)
     files = [] if edit else list(snapshot.files)
@@ -177,27 +203,43 @@ def process_text(raw, settings, key, snapshot, preference, apps=()):
                          tone=tone(snapshot.place, settings.styles) if matched else "", ai=matched and snapshot.place == "ai",
                          # Lists need line breaks, which terminals run as commands and Unicode typing cannot send.
                          smart_format=settings.smart_format and not snapshot.terminal and not route
-                         and settings.insertion_method != "Unicode typing")
+                         and settings.insertion_method != "Unicode typing", **({"before": before} if before else {}))
+        if arguments["ai"] and settings.strong_prompts and not before and level != "None" and wants_strong_prompt(text):
+            arguments["strong"] = True
         models = [settings.cleanup_model]
         if settings.fallback_model.strip() and settings.fallback_model != settings.cleanup_model:
             models.append(settings.fallback_model)
+        choices = [(settings.cleanup_url, model, key) for model in (*models, *groq_spares(settings))]
+        choices += [(spare.cleanup_url, spare.cleanup_model, spare.key) for spare in spares]
         last_error = None
-        for model in models:
-            if len(models) > 1 and cooling_down(settings.cleanup_url, model):
+        for position, (url, model, secret) in enumerate(choices):
+            if position >= len(models) and last_error and not last_error.unavailable:
+                break  # The user's own service answered; its refusal is no reason to ask everyone else.
+            if len(choices) > 1 and cooling_down(url, model):
                 continue
+            if model.startswith("gemini"):
+                arguments["context"] = ""  # Other people's words on screen stay out of a service that may keep them.
             try:
-                cleaned = cleanup(text, key, settings.cleanup_url, model, **arguments)
+                try:
+                    cleaned = cleanup(text, secret, url, model, **arguments)
+                except ProviderError as error:
+                    if error.status is not None or not arguments.pop("strong", None):
+                        raise
+                    cleaned = cleanup(text, secret, url, model, **arguments)  # The rewrite was unusable, so only tidy it up.
                 if not edit:
                     cleaned = fill_snippets(filenames.apply(dictionary.apply(cleaned, settings.vocabulary), files), held)
                     if cleaned is None:
                         raise ProviderError("Cleanup lost a snippet.")
                 if model != settings.cleanup_model:
                     warning += "Used the fallback cleanup model. "
-                return Result(cleaned, raw, snapshot, warning, edit, settings.original_field, route, submit, spoken=spoken)
+                return Result(cleaned, raw, snapshot, warning, edit, settings.original_field, route, submit, spoken=spoken,
+                              stronger="strong" in arguments)
             except ProviderError as error:
                 last_error = error
-                remember_rate_limit(settings.cleanup_url, model, error)
+                remember_rate_limit(url, model, error)
         if edit:
             raise PipelineFailure("Edit failed. Your selected text was left intact.", raw) from None
         warning += f"Cleanup unavailable; raw transcription used. {last_error or 'Models are cooling down.'} "
+        return Result(spoken if held else text, raw, snapshot, warning, edit, settings.original_field, route, submit, spoken=spoken,
+                      uncleaned=True)
     return Result(spoken if held else text, raw, snapshot, warning, edit, settings.original_field, route, submit, spoken=spoken)

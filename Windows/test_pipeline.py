@@ -5,7 +5,7 @@ from unittest.mock import patch
 from context import Snapshot
 import languages
 from pipeline import COOLDOWNS, process_text, speech_to_text
-from provider import ProviderError
+from provider import BASE_URL, ProviderError
 from routing import RunningApp, hold_snippets, macro_rows, macro_text, route_transcript, rows_to_macros, split_submit
 from settings import Settings
 
@@ -150,6 +150,22 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual([call.args[3] for call in cleanup.call_args_list],
                              ["synthetic-primary", "synthetic-backup", "synthetic-backup"])
         finally:
+            COOLDOWNS.clear()
+
+    def test_groqs_third_model_cleans_when_both_chosen_ones_are_used_up(self):
+        limited = ProviderError("limited", 429, 3600)
+        self.addCleanup(COOLDOWNS.clear)
+        settings = Settings(cleanup_model="openai/gpt-oss-120b")
+        with patch("pipeline.cleanup", side_effect=[limited, limited, "First", "Second"]) as cleanup:
+            self.assertEqual([process_text("test", settings, "key", Snapshot(), "Global").text for _ in range(2)], ["First", "Second"])
+        self.assertEqual([call.args[1:4] for call in cleanup.call_args_list][2:], [("key", BASE_URL, "openai/gpt-oss-20b")] * 2)
+        COOLDOWNS.clear()
+        # Never with another service, without a fallback, or after an answer that was refused rather than limited.
+        for other, error in ((dict(cleanup_url="http://localhost:1/v1"), limited), (dict(fallback_model=""), limited), ({}, ProviderError("unusable"))):
+            with patch("pipeline.cleanup", side_effect=error) as cleanup:
+                result = process_text("test", Settings(cleanup_model="openai/gpt-oss-120b", **other), "key", Snapshot(), "Global")
+            self.assertTrue(result.uncleaned)
+            self.assertNotIn("openai/gpt-oss-20b", [call.args[3] for call in cleanup.call_args_list])
             COOLDOWNS.clear()
 
     def test_the_other_groq_model_takes_over_at_the_daily_limit(self):

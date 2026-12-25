@@ -110,7 +110,7 @@ class SpeechAndToneTests(unittest.TestCase):
         self.assertFalse(drops_details("round the total to 2 decimals", "Round the total to two decimals."))
         self.assertTrue(drops_details("round the total to 2 decimals", "Round the total to three decimals."))
         with patch("provider.completion_request", return_value=reply("Write a CSV script.")) as request:
-            result = process_text(spoken, Settings(cleanup_level="High", fallback_model=""), "key", Snapshot(place="ai"), "Global")
+            result = process_text(spoken, Settings(cleanup_level="High", fallback_model="", strong_prompts=False), "key", Snapshot(place="ai"), "Global")
         self.assertEqual(result.text, spoken)
         prompt = request.call_args.args[0]["messages"][0]["content"]
         self.assertGreater(prompt.index(AI_PROMPT.strip()), prompt.index("Cleanup strength: High"))

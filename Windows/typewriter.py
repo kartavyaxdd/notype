@@ -5,21 +5,19 @@ from datetime import datetime
 from pathlib import Path
 import json
 import random
-import threading
 from array import array
 import math
-import queue
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from tkinter.font import Font
-import winsound
 
 from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageTk
 
 from letters import (DEFAULT_STYLE, FLOWERS, FORMATS, INKS, LIMIT, MARGINS, PAPERS, STAMPS, SWIFT_EPOCH,
                      Letter, LetterStore, block_text, export_letter, render_letter, resource_path, ribbon_color)
 from sketch import render_block
-from provider import wav_bytes
+from audio import SPEAKER
+from sounds import RATE
 import theme
 from theme import GREEN, PAGE, SANS, TYPE, mix, px
 
@@ -30,10 +28,10 @@ RAILS = {"Chrome": "#a5a8a7", "Gunmetal": "#5e6264", "Brass": "#b39764"}
 
 
 def typewriter_audio(bell=False):
-    rate = 16000
+    rate = RATE
     duration = 0.14 if bell else 0.032
     count = int(duration * rate)
-    noise = random.Random(42)
+    noise, hiss = random.Random(42), 0.0
     samples = array("h")
     for index in range(count):
         time = index / rate
@@ -41,31 +39,19 @@ def typewriter_audio(bell=False):
         if bell:
             value = (math.sin(2 * math.pi * 1600 * time) + 0.35 * math.sin(2 * math.pi * 2810 * time)) * 2200
         else:
-            value = (noise.uniform(-1, 1) + .5 * math.sin(2 * math.pi * 510 * time)) * 3500
+            hiss = noise.uniform(-1, 1) if index % 2 == 0 else hiss
+            value = (hiss + .5 * math.sin(2 * math.pi * 510 * time)) * 3500
         samples.append(int(value * envelope))
-    return wav_bytes(samples.tobytes(), rate)
+    return samples.tobytes()
 
 
 class TypewriterSounds:
     def __init__(self):
-        self.queue = queue.Queue(maxsize=2)
         self.clack = typewriter_audio()
         self.bell = typewriter_audio(True)
-        threading.Thread(target=self.play, daemon=True).start()
 
     def emit(self, bell=False):
-        try:
-            self.queue.put_nowait(self.bell if bell else self.clack)
-        except queue.Full:
-            pass
-
-    def play(self):
-        while True:
-            data = self.queue.get()
-            try:
-                winsound.PlaySound(data, winsound.SND_MEMORY)
-            except RuntimeError:
-                pass
+        SPEAKER.play(self.bell if bell else self.clack)
 
 
 class TypewriterDesk:

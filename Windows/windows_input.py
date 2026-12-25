@@ -307,6 +307,31 @@ def running_apps():
     return apps
 
 
+class ProcessEntry(ct.Structure):
+    _fields_ = [("size", wt.DWORD), ("usage", wt.DWORD), ("process", wt.DWORD), ("heap", ct.c_void_p), ("module", wt.DWORD),
+                ("threads", wt.DWORD), ("parent", wt.DWORD), ("priority", wt.LONG), ("flags", wt.DWORD), ("name", wt.WCHAR * 260)]
+
+
+def program_of(process):
+    """The file name of a process in small letters. For a web view, that of the app it belongs to, such as Teams."""
+    snapshot = ct.WinDLL("kernel32").CreateToolhelp32Snapshot
+    snapshot.restype = wt.HANDLE
+    handle, entry, known = wt.HANDLE(snapshot(2, 0)), ProcessEntry(size=ct.sizeof(ProcessEntry)), {}
+    try:
+        more = kernel32.Process32FirstW(handle, ct.byref(entry))
+        while more:
+            known[entry.process] = entry.parent, entry.name.lower()
+            more = kernel32.Process32NextW(handle, ct.byref(entry))
+    finally:
+        kernel32.CloseHandle(handle)
+    parent, name = known.get(process, (0, ""))
+    for _ in range(5):
+        if name != "msedgewebview2.exe":
+            break
+        parent, name = known.get(parent, (0, ""))
+    return name
+
+
 def window_metadata(target):
     if not target:
         return "", ""
@@ -697,6 +722,18 @@ class KeyboardHook:
             user32.UnhookWindowsHookEx(self.mouse_handle)
         if self.handle:
             user32.UnhookWindowsHookEx(self.handle)
+
+
+class LastInput(ct.Structure):
+    _fields_ = [("size", wt.UINT), ("time", wt.DWORD)]
+
+
+def idle_seconds():
+    """How long nobody has touched the keyboard or mouse."""
+    last = LastInput(size=ct.sizeof(LastInput))
+    if not user32.GetLastInputInfo(ct.byref(last)):
+        return 0
+    return ((kernel32.GetTickCount() - last.time) & 0xffffffff) / 1000
 
 
 class SingleInstance:

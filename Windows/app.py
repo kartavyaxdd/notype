@@ -1,10 +1,11 @@
 """Notype's Windows desktop application and dictation pipeline."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import lru_cache
 import hashlib
 import base64
-import importlib
 import io
 import os
 import queue
@@ -24,17 +25,22 @@ from PIL import Image, ImageDraw, ImageTk
 import pystray
 
 from assistant import Preview
-from context import ContextTask, Snapshot, capture, field_text, insertion_target, reactivate_original, select_text, strayed
+from context import ContextTask, Snapshot, capture, field_text, insertion_target, reactivate_original, select_text, strayed, warm_up
 from ahead import AheadTranscriber
-from audio import AudioMute, AudioPlayer, Microphone, alert, preferred
+from audio import SPEAKER, AudioMute, AudioPlayer, Microphone, alert, preferred
 from branding import app_icon, register_fonts
 from clipboard import Clipboard
 import dictionary
+from drafting import Draft
 from flow import Flow
 from history import Run, RunLog
 from languages import CODES, NAMES, listed
 from lists import Changes, EntryList
+from media import MediaVolume
+from meeting_desk import MeetingDesk
 from onboarding import Onboarding
+import overflow
+from live import LiveWords
 from overlay import LiveOverlay, monitors
 from pipeline import Result, process_audio, process_request, process_text, speech_to_text
 from prompt_lab import PromptLab
@@ -42,7 +48,7 @@ from prompts import CLEANUP_PROMPT, CONTEXT_PROMPT, STYLES
 from provider import CONNECTIONS, ProviderError, models
 from realtime import RealtimeSession
 from routing import BROWSERS, EDITORS, PLACES, TERMINALS, macro_rows, place, rows_to_macros
-from settings import LEVELS, Settings, load_keys, save_keys
+from settings import KEYS, LEVELS, Settings, load_keys, save_keys
 from startup import set_startup
 import theme
 from theme import GREEN, SANS, px
@@ -50,13 +56,13 @@ from shortcut_capture import ShortcutCapture
 from typewriter import TypewriterDesk
 from voice_profile import ProfilePage, VoiceProfile
 from updater import check_release, current_version, install_download, trusted_download
-from windows_input import (PASTING_TERMINALS, TERMINAL_PASTE, Hotkey, SingleInstance, get_shortcuts, modifiers_released,
+from windows_input import (PASTING_TERMINALS, TERMINAL_PASTE, Hotkey, SingleInstance, get_shortcuts, idle_seconds, modifiers_released,
                            activate_app, activate_window, focused_target, native_field, press_enter, replace_native, restore_window,
                            running_apps, select_native, type_text, window_metadata)
 
 SHORTCUTS = ("hold", "toggle", "paste", "ask", "undo")
 KEEP_SECONDS = 600  # How long a failed or cancelled recording can be brought back.
-CONNECTION = ("transcription_url", "transcription_model", "backup_url", "backup_model", "cleanup_url", "cleanup_model", "fallback_model")
+CONNECTION = ("transcription_url", "transcription_model", "backup_url", "backup_model", "cloudflare_account", "cleanup_url", "cleanup_model", "fallback_model")
 
 
 @dataclass
@@ -69,6 +75,7 @@ class Dictation:
     preference: str
     context_task: object = None
     ahead: object = None
+    draft: object = None  # The part of a long dictation that is already written.
     ask: bool = False
     local_test: bool = False
     writer_target: tuple | None = None
@@ -103,6 +110,10 @@ def app_name(process):
     return {"winword": "Word", "powerpnt": "PowerPoint", "msedge": "Edge", "code": "VS Code", "windowsterminal": "Terminal"}.get(name, name.title())
 
 
+TRAY = ThreadPoolExecutor(1, "Tray")  # Windows takes up to 0.1 s to change the icon, just when the notch should move.
+
+
+@lru_cache
 def tray_image(state):
     original = app_icon()
     if original is not None:
@@ -122,6 +133,8 @@ def tray_image(state):
 
 
 class Notype:
+    caption = None, "", 0.0  # The recording, its latest words, and since when
+
     def __init__(self, root, instance=None):
         self.root = root
         self.instance = instance
@@ -137,10 +150,11 @@ class Notype:
             pass
         self.microphone = Microphone()
         self.audio_mute = AudioMute()
+        self.media_volume = MediaVolume()
         try:
             keys = load_keys(self.settings)
         except Exception:
-            keys = [os.environ.get("GROQ_API_KEY", ""), "", ""]
+            keys = [os.environ.get("GROQ_API_KEY", ""), *[""] * (len(KEYS) - 1)]
         self.keys = [tk.StringVar(value=key) for key in keys]
         self.saved_keys = keys
         self.finished_at = self.watcher = None
@@ -181,6 +195,7 @@ class Notype:
         self.style = theme.apply(root)
         theme.size_window(root, (1040, 740), (900, 620))
         root.protocol("WM_DELETE_WINDOW", self.hide)
+        self.desk = MeetingDesk(self)
         self.build_ui()
         self.overlay = LiveOverlay()
         self.clipboard = Clipboard(root, self.detail.set)
@@ -194,11 +209,14 @@ class Notype:
             pystray.MenuItem("Open Notype", lambda: self.messages.put(("show", None)), default=True),
             pystray.MenuItem("Settings", lambda: self.messages.put(("show_settings", None))),
             pystray.MenuItem("Start / stop dictation", lambda: self.messages.put(("toggle", None))),
+            pystray.MenuItem("Start / finish notes", lambda: self.messages.put(("notes", None))),
             pystray.MenuItem("Copy latest transcript", lambda: self.messages.put(("copy_latest", None))),
             pystray.MenuItem("Retry failed or cancelled dictation", lambda: self.messages.put(("retry", None))),
             pystray.MenuItem("Quit", lambda: self.messages.put(("quit", None))),
         ))
         threading.Thread(target=self.tray.run, daemon=True).start()
+        for state in ("recording", "processing"):
+            TRAY.submit(tray_image, state)  # Drawn before the first dictation needs it
         if self.settings.warm_microphone:
             try:
                 self.microphone.configure(self.settings.microphone, True)
@@ -206,8 +224,12 @@ class Notype:
                 self.set_status("Microphone warmup unavailable", "Dictation will use normal microphone startup.")
         self.microphone.setting = self.settings.microphone
         threading.Thread(target=self.microphone.keep_ready, daemon=True).start()
-        threading.Thread(target=importlib.import_module, args=("uiautomation",), daemon=True).start()  # Slow the first time
+        threading.Thread(target=warm_up, daemon=True).start()
+        if self.settings.alert_sounds:
+            SPEAKER.play(b"")  # Nothing to hear yet. The first sound then comes at once.
+        self.desk.start()
         self.root.after(40, self.poll)
+        self.root.after(1500, self.prepare_pages)
         self.root.bind_all("<MouseWheel>", self.scroll_settings, add="+")
 
     def without_clashes(self):
@@ -261,19 +283,23 @@ class Notype:
         tabs.flow = Flow(self.root)
         home = self.tab(tabs, "Home")
         writing = self.tab(tabs, "Letters")
+        notes = self.tab(tabs, "Notes", "Your *notes*")
         runs = self.tab(tabs, "Run log", "Run *log*")
         voice = self.tab(tabs, "Voice", "Your *voice*", "What Notype has noticed about how you speak. These counts never leave your PC.")
         words = self.tab(tabs, "Words", "Your *words*", "Names, snippets and rewrites. Changes here are saved at once.")
-        self.runs_page, self.voice_page, self.lists_page = tabs.tabs()[2:]
+        notes_page, self.runs_page, self.voice_page, self.lists_page = tabs.tabs()[2:]
         settings = [self.tab(tabs, title, "*Settings*", hint, "Settings") for title, hint in (
             ("General", "Shortcuts, your microphone and how text is inserted."),
+            ("Meetings", "Notes for calls, reminders and your calendar."),
             ("Providers", "Audio and enabled text inputs go directly to the services you choose here."),
             ("Prompts", "How Notype cleans up and styles your words."),
             ("Advanced", "Recording overlay, sounds, history and voice commands."))]
-        general, providers, prompts, advanced = settings
-        self.general_page, self.providers_page = tabs.tabs()[5:7]
+        general, meetings, providers, prompts, advanced = settings
+        first = tabs.tabs().index(self.lists_page) + 1
+        self.general_page, meetings_page, self.providers_page = tabs.tabs()[first:first + 3]
+        self.advanced_page = tabs.tabs()[-1]
         theme.Navigation(top, tabs).pack(side="right")
-        for page in tabs.tabs()[5:]:
+        for page in tabs.tabs()[first:]:
             row = theme.Navigation(self.headers[page], tabs, "Settings")
             row.pack(side="right", anchor="s")
             row.move(page)
@@ -284,6 +310,7 @@ class Notype:
         self.build_home(home)
         self.build_voice(voice)
         self.build_general(general)
+        self.desk.build_settings(meetings_page, meetings)
         self.build_providers(providers)
         self.build_lists(words)
         self.build_prompts(prompts)
@@ -292,6 +319,7 @@ class Notype:
         self.typewriter.flow = tabs.flow
         self.writer = self.typewriter.editor
         self.build_runs(runs)
+        self.desk.build_page(notes_page, notes)
         tabs.pack(fill="both", expand=True)
         tabs.select(0)
 
@@ -318,6 +346,10 @@ class Notype:
         self.record_button = theme.button(top, "Try it here", self.record_test, "Primary.")
         self.record_button.pack(side="right")
         theme.button(top, "Clear", self.clear).pack(side="right", padx=px(8))
+        self.live_switch = tk.BooleanVar(value=self.settings.live_words != "Off")
+        theme.Switch(top, self.live_switch).pack(side="right", padx=px(6, 18))
+        theme.label(top, "Live words", "Hint.").pack(side="right")
+        self.live_switch.trace_add("write", self.switch_live_words)
         latest = ttk.Frame(body, style="Night.TFrame")
         latest.pack(fill="x", pady=px(0, 8))
         theme.button(latest, "Copy", self.copy, "Mint.").pack(side="right", anchor="n", padx=px(16, 0))
@@ -325,6 +357,44 @@ class Notype:
         self.transcript.master.pack(side="left", fill="x", expand=True)
         self.history_list = theme.Said(body, self.select_history, self.copy)
         self.history_list.pack(fill="both", expand=True)
+
+    def switch_live_words(self, *_):
+        """Show or stop showing the words at once, also in the middle of a dictation."""
+        on, settings = self.live_switch.get(), self.settings
+        if on == (settings.live_words != "Off"):
+            return
+        if on and not settings.live_service:  # Whoever hears the voice is the user's choice, never a default.
+            self.live_switch.set(False)
+            self.tabs.select(self.advanced_page)
+            self.set_status(self.status.get(), "Choose Google or Cloudflare under Live words, then save.", self.state)
+            return
+        try:
+            self.save_now(live_words=settings.live_service if on else "Off", live_service=settings.live_service if on else settings.live_words)
+        except ValueError as error:
+            self.live_switch.set(not on)
+            messagebox.showerror("Notype", str(error))
+            return
+        self.options["live_words"].set(self.settings.live_words)
+        if self.recorder is None or self.session is None:
+            return
+        if on:
+            self.recorder.live = self.live_words(self.settings, self.provider_keys(self.settings)[3], self.recorder, self.session.context_task)
+        else:
+            if self.recorder.live:
+                self.recorder.live.cancel()
+                self.recorder.live = None
+            self.overlay.live("")
+
+    def live_words(self, settings, spares, recorder, context_task):
+        """A session that shows this recording's words, or None."""
+        if settings.live_words == "Off" or not settings.show_overlay:
+            return None
+        service = next((service for service in spares if service.name == settings.live_words), None)
+        if service is None:
+            self.caption = recorder, f"Live words need a {settings.live_words} key", time.monotonic()
+            return None
+        return LiveWords(service, listed(settings.languages), recorder.rate, self.overlay.live,
+                         lambda: context_task is None or not context_task.resolve().password)
 
     def build_voice(self, page):
         self.voice_view = ProfilePage(page, self.profile)
@@ -437,6 +507,20 @@ class Notype:
         self.entry(card, "API base URL", "backup_url", "For example http://localhost:8000/v1.")
         self.key_entry(card, "API key", self.keys[2], "Never sent to another service.")
         self.entry(card, "Model", "backup_model")
+        card = theme.section(page, "Cloudflare, for busy days", "Free. Takes over speech and cleanup when your usual services are down or "
+                             "over their limit. Cloudflare says it keeps nothing you send and does not train on it.")
+        self.entry(card, "Account ID", "cloudflare_account", "Press Save settings after entering it.")
+        self.key_entry(card, "API token", self.keys[3], "Use Cloudflare's Workers AI token.")
+        row = card.row("Connection", "Sends a second of silence and one test sentence.")
+        row.add(theme.button(row.card, "Check", lambda: self.check_spare("Cloudflare")))
+        row.add(theme.button(card, "Get a free token", lambda: webbrowser.open("https://dash.cloudflare.com/?to=/:account/ai/workers-ai")))
+        card = theme.section(page, "Google Gemini, the last resort", "Free. Used only when everything else is down or over its limit. "
+                             "Google may keep what you say, have people read it and use it to improve its products. Leave the key empty "
+                             "if you dictate anything private.")
+        self.key_entry(card, "API key", self.keys[4])
+        row = card.row("Connection", "Sends a second of silence and one test sentence.")
+        row.add(theme.button(row.card, "Check", lambda: self.check_spare("Google")))
+        row.add(theme.button(card, "Get a free key", lambda: webbrowser.open("https://aistudio.google.com/apikey")))
         card = theme.section(page, "Text cleanup and editing")
         self.key_entry(card, "API key", self.keys[1], "Optional. The speech key is used for the same URL.")
         self.entry(card, "API base URL", "cleanup_url")
@@ -501,6 +585,8 @@ class Notype:
         card = theme.section(page, "Writing help")
         self.check(card, "Format by meaning", "smart_format", "Lists, paragraphs, times and amounts, laid out as you mean them.")
         self.check(card, "Match each app's style", "match_tone", "Uses the styles below, and careful rules for prompts to AI apps.")
+        self.check(card, "Make my prompts stronger", "strong_prompts",
+                   "In AI apps, a loosely spoken request becomes the prompt an expert would write. Replies stay as you said them.")
         self.check(card, "Write Hindi in English letters", "roman_script", "Keeps mixed Hindi and English as you speak it: “kal milte hain”.")
         card = theme.section(page, "Style for each kind of app", "Choose a style, or type your own words, such as “short and warm, British spelling”. "
                              "The second box sets the cleanup strength there.")
@@ -566,6 +652,9 @@ class Notype:
         self.combo(card, "Style", "overlay_style", ("Notch", "Pill", "Compact"), "Notch hangs from the top edge, as on the Mac.")
         self.combo(card, "Display", "overlay_display", ("Active display", "Primary display", *monitors().keys()))
         self.check(card, "Show recording timer", "show_timer")
+        self.combo(card, "Live words (experimental)", "live_words", ("Off", "Google", "Cloudflare"),
+                   "Shows each word as you say it. Google is quickest and free, but may keep what you say and use it to improve its products. "
+                   "Cloudflare is free for about 12 minutes a day. Needs that service's key in Providers.")
         card = theme.section(page, "Recording")
         self.number(card, "Longest recording (minutes)", "max_minutes", 1, 60)
         self.number(card, "Shortcut start delay (ms)", "start_delay", 0, 500, 25)
@@ -573,7 +662,7 @@ class Notype:
         self.check(card, "Mute playback during dictation", "mute_audio")
         self.check(card, "Play alert sounds", "alert_sounds")
         row = self.number(card, "Alert volume (%)", "alert_volume", 0, 100, 10)
-        row.add(theme.button(row.card, "Preview", lambda: alert(self.options["alert_volume"].get())))
+        row.add(theme.button(row.card, "Preview", lambda: alert(self.options["alert_volume"].get(), "landed")))
         card = theme.section(page, "Voice commands")
         self.check(card, "Voice routing", "voice_routing", "Say “type in Notepad” or “search on Google”.")
         self.check(card, "Say “press enter” to submit", "press_enter", "Presses Enter after the text is inserted.")
@@ -823,6 +912,20 @@ class Notype:
                 self.messages.put(("models_error", group))
         threading.Thread(target=fetch, daemon=True).start()
 
+    def check_spare(self, name):
+        account = self.options["cloudflare_account"].get().strip()
+        service = next((item for item in overflow.services(account, *[key.get().strip() for key in self.keys[3:]]) if item.name == name), None)
+        if service is None:
+            messagebox.showinfo("Notype", "Enter the account ID and the API token first." if name == "Cloudflare" else "Enter the API key first.")
+            return
+        def ask():
+            try:
+                overflow.check(service)
+                self.messages.put(("spare_checked", f"{name} works for speech and cleanup."))
+            except (ProviderError, ValueError) as error:
+                self.messages.put(("spare_failed", f"{name} did not work. {error}"))
+        threading.Thread(target=ask, daemon=True).start()
+
     def view_default_prompt(self, text, title):
         window = tk.Toplevel(self.root)
         window.title(title)
@@ -923,7 +1026,9 @@ class Notype:
             messagebox.showerror("Notype", "Could not save preferences or credentials.")
             return
         previous, self.settings = self.settings, settings
-        self.saved_keys = keys if settings.remember_keys else ["", "", ""]
+        self.live_switch.set(settings.live_words != "Off")
+        self.desk.keys = self.provider_keys(settings)
+        self.saved_keys = keys if settings.remember_keys else [""] * len(KEYS)
         self.prompt_date.set(settings.prompt_modified or "Default · 2026-10-10")
         self.context_date.set(settings.context_prompt_modified or "Default · 2026-02-24")
         self.offer_cleanup(previous)
@@ -946,10 +1051,14 @@ class Notype:
         self.state = state
         self.status.set(title)
         self.detail.set(detail)
-        self.tray.icon = tray_image(state)
-        self.tray.title = "Notype — " + title
+        TRAY.submit(self.show_in_tray, state, title)
         self.record_button.configure(text="Stop recording" if state == "recording" else "Try it here",
                                      state="disabled" if state == "processing" else "normal")
+
+    def show_in_tray(self, state, title):
+        if self.tray.icon is not tray_image(state):
+            self.tray.icon = tray_image(state)
+        self.tray.title = "Notype — " + title
 
     def hide(self):
         self.root.withdraw()
@@ -1159,7 +1268,7 @@ class Notype:
                            vocabulary=run.vocabulary or self.settings.vocabulary,
                            prompt=run.prompt or self.settings.prompt,
                            context_prompt=run.context_prompt or self.settings.context_prompt)
-        speech_key, cleanup_key, backup_key = self.provider_keys(settings)
+        speech_key, cleanup_key, backup_key, spares = self.provider_keys(settings)
         self.processing = True
         attempt = self.active
         self.set_status("Retrying run", "Processing saved data without inserting text.", "processing")
@@ -1168,9 +1277,9 @@ class Notype:
                 snapshot = Snapshot(selected=run.selected, nearby=run.nearby, image=run.image)
                 if audio:
                     result = process_audio(run.recording(), settings, speech_key, cleanup_key, snapshot, run.preference,
-                                           backup_key=backup_key)
+                                           backup_key=backup_key, spares=spares)
                 else:
-                    result = process_text(run.raw, settings, cleanup_key, snapshot, run.preference)
+                    result = process_text(run.raw, settings, cleanup_key, snapshot, run.preference, spares=spares)
                 self.messages.put(("retry_result", (attempt, replace(run, raw=result.raw, text=result.text,
                                                                      status=result.warning or "Retry completed"))))
             except Exception:
@@ -1179,16 +1288,17 @@ class Notype:
 
     def provider_keys(self, settings):
         """The current keys. A key is shared only between services at the same address."""
-        speech, cleanup, backup = [key.get().strip() for key in self.keys]
+        speech, cleanup, backup, *free = [key.get().strip() for key in self.keys]
         return (speech, cleanup or (speech if settings.cleanup_url == settings.transcription_url else ""),
-                backup or (speech if settings.backup_url == settings.transcription_url else ""))
+                backup or (speech if settings.backup_url == settings.transcription_url else ""),
+                overflow.services(settings.cloudflare_account, *free))
 
     def keep(self, dictation, title, action):
         """Hold a recording that was not finished, so its words are not lost, and say how to get it back."""
-        for sender in (dictation.ahead, dictation.recorder.realtime):
+        for sender in (dictation.ahead, dictation.recorder.realtime, dictation.draft):
             if sender:
                 sender.cancel()
-        dictation.ahead = dictation.recorder.realtime = None
+        dictation.ahead = dictation.recorder.realtime = dictation.draft = None
         dictation.kept_at = time.monotonic()
         self.waiting, self.retry_next = dictation, True
         self.overlay.hide()
@@ -1273,7 +1383,7 @@ class Notype:
         self.set_status("Ready to dictate", title + ". Nothing was typed.")
         if quiet or not dictation or dictation.delivered or not dictation.recorder.chunks:
             self.overlay.hide()
-            for sender in (dictation.ahead, dictation.recorder.realtime) if dictation else ():
+            for sender in (dictation.ahead, dictation.recorder.realtime, dictation.draft) if dictation else ():
                 if sender:
                     sender.cancel()
             if not quiet:
@@ -1282,6 +1392,26 @@ class Notype:
                                     "Nothing was typed", None, self.settings)
             return
         self.keep(dictation, title, "brings it back")
+
+    def landed(self, message=""):
+        self.overlay.finish(True, message)
+        if self.settings.alert_sounds:
+            alert(self.settings.alert_volume, "landed")
+
+    def heard(self, recorder, text):
+        """Show the words just written down while the speaker goes on."""
+        words = text.split()
+        tail = ""
+        while words and len(tail) + len(words[-1]) < 34:
+            tail = f"{words.pop()} {tail}".strip()
+        self.caption = recorder, "…" + tail if words else tail, time.monotonic()
+
+    def caption_for(self, recorder):
+        """What the notch says below the bars: a problem first, otherwise the latest words for a few seconds."""
+        if note := self.recording_note(recorder):
+            return note, True
+        whose, text, since = self.caption
+        return (text if whose is recorder and time.monotonic() - since < 4 else ""), False
 
     @staticmethod
     def recording_note(recorder):
@@ -1300,8 +1430,11 @@ class Notype:
         self.timer = self.release_timer = None
         recorder, self.recorder = self.recorder, None
         self.microphone.detach(recorder)
+        if recorder and recorder.live:
+            recorder.live.cancel()
         self.mode = None
         self.audio_mute.end()
+        self.media_volume.end()
         dictation, self.session = self.session, None
         return dictation
 
@@ -1332,7 +1465,7 @@ class Notype:
         except ValueError as error:
             self.set_status("Settings need attention", str(error))
             return
-        keys = speech_key, cleanup_key, backup_key = self.provider_keys(settings)
+        keys = speech_key, cleanup_key, backup_key, spares = self.provider_keys(settings)
         if settings.transcription_url == "https://api.groq.com/openai/v1" and not speech_key:
             self.set_status("API key required", "Enter your Groq API key on the Providers page.")
             self.show()
@@ -1363,7 +1496,8 @@ class Notype:
             context_task = ContextTask(self.snapshot, settings, cleanup_key)
         # Groq has no realtime transcription socket, so connecting would only fail.
         realtime = settings.realtime_streaming and urlsplit(settings.transcription_url).hostname != "api.groq.com"
-        self.ahead = None
+        self.ahead = draft = None
+        preference = settings.hold_cleanup if mode == "hold" else settings.toggle_cleanup
         if realtime and (self.snapshot.identity or self.writer_target or not target):
             session = RealtimeSession(settings.transcription_url, speech_key, settings.realtime_model,
                                       settings.transcription_language, self.recorder.rate,
@@ -1373,17 +1507,33 @@ class Notype:
             def transcribe_ahead(audio, previous):
                 if context_task is not None and context_task.resolve().password:
                     raise ProviderError("The original field is protected.")
-                return speech_to_text(audio, settings, speech_key, previous, backup_key)
-            self.ahead = AheadTranscriber(self.recorder, transcribe_ahead)
+                return speech_to_text(audio, settings, speech_key, previous, backup_key, spares)
+            initial = self.snapshot
+            def destination():
+                found = context_task.resolve() if context_task else initial
+                return replace(found, title=initial.title, place=initial.place,
+                               terminal=window_metadata(initial.target)[0].lower() in TERMINALS)
+            if not ask and not self.writer_target:
+                draft = Draft(settings, cleanup_key, preference, spares, destination, running_apps)
+            recorder = self.recorder
+
+            def heard(text):
+                self.heard(recorder, text)
+                if draft:
+                    draft.add(text)
+            self.ahead = AheadTranscriber(recorder, transcribe_ahead, heard)
+        if live := self.live_words(settings, spares, self.recorder, context_task):
+            self.microphone.attach_realtime(self.recorder, live, "live")
         for url in {settings.transcription_url, settings.cleanup_url}:
             threading.Thread(target=CONNECTIONS.warm, args=(url,), daemon=True).start()
-        if settings.mute_audio:
+        if not self.desk.taker and not settings.mute_audio:
+            self.media_volume.begin()
+        if settings.mute_audio and not self.desk.taker:  # The notes need to hear the call.
             self.audio_mute.begin()
         elif settings.alert_sounds:
             alert(settings.alert_volume)
         self.session = Dictation(self.recorder, settings, keys, self.snapshot,
-                                 settings.hold_cleanup if mode == "hold" else settings.toggle_cleanup, context_task, self.ahead,
-                                 ask, local_test, self.writer_target, self.original_control)
+                                 preference, context_task, self.ahead, draft, ask, local_test, self.writer_target, self.original_control)
         self.snapshot = Snapshot()
         self.set_status("Recording", "Speak naturally. Click Stop recording when finished." if local_test else
                         "Say what you need, then press the Ask Notype shortcut again." if ask else
@@ -1447,13 +1597,13 @@ class Notype:
             return
         dictation = self.stop_recording()
         if dictation.settings.alert_sounds:
-            alert(dictation.settings.alert_volume, ending=True)
+            alert(dictation.settings.alert_volume, "up")
         self.overlay.process()
         self.begin_processing(dictation)
 
     def process(self, dictation, attempt):
         recorder, settings, snapshot = dictation.recorder, dictation.settings, dictation.snapshot
-        speech_key, cleanup_key, backup_key = dictation.keys
+        speech_key, cleanup_key, backup_key, spares = dictation.keys
         preference, typewriter, ahead = dictation.preference, bool(dictation.writer_target), dictation.ahead
         audio = None
         try:
@@ -1476,14 +1626,15 @@ class Notype:
             if attempt != self.active:
                 return  # Cancelled: send nothing more.
             if dictation.ask:
-                raw, action = process_request(audio, settings, speech_key, cleanup_key, snapshot, realtime_text, backup_key)
+                raw, action = process_request(audio, settings, speech_key, cleanup_key, snapshot, realtime_text, backup_key, spares)
                 self.messages.put(("run", (attempt, Run.create(settings, snapshot, preference, raw=raw, text=action.text if action else "",
                                                                status="Asked Notype", audio=audio))))
                 self.messages.put(("action", (attempt, action, snapshot)))
                 self.remember(settings, raw, "", audio, recorder)
                 return
             result = process_audio(audio, settings, speech_key, cleanup_key, snapshot, preference,
-                                   running_apps() if settings.voice_routing else (), realtime_text, typewriter, backup_key)
+                                   running_apps() if settings.voice_routing else (), realtime_text, typewriter, backup_key, spares,
+                                   dictation.draft)
             if recorder.realtime and not realtime_text:
                 result = replace(result, warning="Realtime unavailable; used file transcription. " + result.warning)
             if problem := recorder.problem():
@@ -1679,7 +1830,7 @@ class Notype:
         if sent and self.settings.learn_corrections and target and not edit and not result.route:
             self.watch_corrections(target, text)
         if sent:
-            self.overlay.finish()  # The tick belongs to the moment the text appears.
+            self.landed("Stronger prompt" if result.stronger else "")  # The tick belongs to the moment the text appears.
         self.set_status("Dictation ready", warning + (f"Text sent to the active field{elapsed}." if sent else
                         "You moved to another window, so nothing was typed there. Use Paste Again to insert it." if moved else
                         "Insertion could not be confirmed. Use Paste Again or copy the transcript."))
@@ -1717,7 +1868,7 @@ class Notype:
         if not snapshot.selected or snapshot.password or app.lower() in TERMINALS:
             self.overlay.notice(item["name"], "Select some text first", target, settings)
             return
-        _, key, _ = self.provider_keys(settings)
+        _, key, _, spares = self.provider_keys(settings)
         self.processing, attempt = True, self.attempts + 1
         self.rewriting = True
         self.finished_at = time.perf_counter()
@@ -1727,7 +1878,7 @@ class Notype:
 
         def work():
             try:
-                result = process_text(item["instruction"], settings, key, snapshot, "Global")
+                result = process_text(item["instruction"], settings, key, snapshot, "Global", spares=spares)
                 self.messages.put(("rewritten", (attempt, replace(result, rewrite=item["name"]), "")))
             except Exception as error:
                 message = str(error) if isinstance(error, ProviderError) else "The rewrite failed."
@@ -1866,7 +2017,7 @@ class Notype:
         self.history.insert(0, (text, ", ".join(filter(None, (app, datetime.now().strftime("%H:%M"))))))
         self.history = self.history[:20]
         if local_test:
-            self.overlay.finish()
+            self.landed()
             self.processing = False
             self.set_status("Test completed", result.warning or "Your transcript is ready to copy. Try the global shortcut in another app.")
         else:
@@ -1874,6 +2025,12 @@ class Notype:
         self.history_list.fill(self.history)  # Drawing the window can wait until the text is where it belongs.
         self.transcript.delete("1.0", "end")
         self.transcript.insert("1.0", text)
+
+    def prepare_pages(self):
+        """Get unopened pages ready one by one, only while nobody is typing, clicking or dictating."""
+        busy = self.recorder is not None or self.processing or not self.tabs.winfo_viewable() or idle_seconds() < 1
+        if busy or self.tabs.prepare():
+            self.root.after(500 if busy else 150, self.prepare_pages)
 
     def poll(self):
         closed = False
@@ -1911,6 +2068,10 @@ class Notype:
                 self.rewrite(int(event[8:]), data)
             elif event == "undo":
                 self.undo_cleanup()
+            elif event == "meeting":
+                self.desk.handle(*data)
+            elif event == "notes":
+                self.desk.toggle()
             elif event == "ask":
                 self.ask(data)
             elif event == "retry":
@@ -1966,6 +2127,10 @@ class Notype:
                 for name in names:
                     self.model_widgets[name].configure(values=available)
                 messagebox.showinfo("Notype", f"Provider connected. {len(available)} models available.")
+            elif event == "spare_checked":
+                messagebox.showinfo("Notype", data)
+            elif event == "spare_failed":
+                messagebox.showerror("Notype", data)
             elif event == "models_error":
                 messagebox.showerror("Notype", "Could not validate the provider. Check the API key and URL.")
             elif event == "playback_error":
@@ -2006,7 +2171,7 @@ class Notype:
             self.finish()
         self.update_playback()
         if self.recorder is not None:
-            self.overlay.say(self.recording_note(self.recorder))
+            self.overlay.say(*self.caption_for(self.recorder))
         self.overlay.capture = self.recorder or self.armed
         if self.wave.winfo_viewable():
             self.wave.draw(self.state, self.recorder.level if self.recorder is not None else 0)
@@ -2014,6 +2179,7 @@ class Notype:
     def close(self):
         self.stop_playback()
         self.save_about()
+        self.desk.close()
         self.close_preview()
         self.close_changes()
         if self.watcher:
@@ -2025,6 +2191,7 @@ class Notype:
         self.tray.stop()
         self.tabs.flow.finish()
         self.audio_mute.end()
+        self.media_volume.close()
         if self.instance:
             self.instance.close()
         self.microphone.closed.set()

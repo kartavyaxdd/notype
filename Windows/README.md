@@ -37,6 +37,49 @@ the notification area, reopened from the tray, or quit entirely.
 - **Ctrl+Shift+Alt+V** swaps the text just inserted with the words you said, and
   back. If the text was changed since, the original is copied instead.
 
+### Long dictations are ready when you stop
+
+Notype transcribes and cleans what you say in parts while you are still talking, so only
+the last sentence is left when you let go. The notch shows the latest words as they are
+written. Taking something back ("no wait", "scratch that") cleans the whole text together,
+and so does a nearly used up daily limit, because parts need more requests.
+
+### Live words (experimental)
+
+Advanced settings, Live words, shows each word in the notch while you say it. It is off
+until you choose a service, and it needs that service's key. Your recording is then also
+sent there while you speak, except from password fields. The words are only a preview: the
+text that is inserted still comes from your usual speech service. The Live words switch on
+the Home page turns them off and on again at once, also while you are speaking.
+
+- Google (`gemini-transcribe-live-1`) is the quickest, about four updates a second, and
+  free. On its free service Google may keep what you say and use it to improve its products.
+- Cloudflare (`@cf/deepgram/nova-3`) updates about once a second. The free daily allowance
+  lasts for about 12 minutes of speech and is shared with Cloudflare as a backup service.
+
+### Stronger prompts
+
+In AI apps, a loosely spoken request becomes the prompt an expert would write: the goal
+first, everything you asked for, and the few points that are usually forgotten. Notype
+checks that no condition or number was lost and that none was made up; otherwise it only
+tidies your words. Replies such as "no, the first one was better" stay as they are. The
+undo shortcut brings your own words back. Turn it off in Prompts.
+
+### Notes for meetings and conversations
+
+On the Notes page, choose "In a call" to note both sides of a call on this PC, or "In the
+room" for people around you. Notype also offers this by itself when Zoom, Teams, Google
+Meet or another calling app starts to use your microphone. Nothing is recorded until you
+agree, and a small bar with the time stays on screen while it is. Tell the others that you
+take notes; in many places you must. When the call ends, you get a summary, decisions, who
+does what, and the transcript. A meeting that cannot be finished, for example without a
+connection, is kept and finished later.
+
+Connect your calendar in Settings, Meetings, and Notype says "You have a meeting" 30 minutes
+before each one. The easy way is to copy your calendar's private iCal link: Notype notices
+it. If you have your own Google Cloud client, you can sign in with Google instead. Whole-day
+events and declined Google meetings are left out.
+
 ### Nothing you say is lost
 
 A failed or cancelled recording is kept in memory only, for 10 minutes or until you
@@ -46,6 +89,13 @@ microphones in General; the next one is used when the first is missing. "We can'
 hear you" appears after 3 silent seconds. Dictations may last 20 minutes, with a
 warning a minute before the end. A backup speech service in Providers, which may be
 a server on this PC, takes over when the main one is down, slow or over its limit.
+
+On Groq, each model has its own daily limit. When your cleanup and fallback models are used up,
+a third Groq model takes over with the same key, so nothing new receives your text.
+
+For busy days, add free Cloudflare or Google keys in Providers. Cloudflare, then Google,
+take over speech and cleanup once the services above them are down or over their daily
+limit. "Ask Notype" and the Typewriter's own cleanup still use only your cleanup service.
 
 Change or disable shortcuts in General settings. The shortcut recorder supports
 individual modifier sides, modifier-only shortcuts such as Right Ctrl, and the
@@ -155,7 +205,19 @@ apps' results. Notype writes its own times, never words, only while the
 - Without a backup speech service, Groq's other Whisper model takes over when yours is over its limit or
   down. It is the same service and the same key.
 - The backup speech service receives your audio only if you set one up. Each key goes only to its own address.
+- Cloudflare and Google receive audio and text only after you enter their keys, and only when the services above
+  them are down or over their limit. Cloudflare says it keeps and trains on nothing. Google's free service may keep
+  what it gets, let people read it and use it to improve its products, so it comes last and never gets nearby text.
+  Text you selected for Edit Mode or a rewrite is sent, because it is what is being edited.
 
+- Notes record only after you start them. Sound goes to your speech service (Cloudflare first if you added it, never
+  Google), and text to your cleanup service. The sound is deleted from this PC as soon as its words are saved. Notes and
+  transcripts stay on this PC in `%LOCALAPPDATA%\Notype\Notes`, encrypted for your Windows user, until you delete them.
+  What you dictate during a call stays out of the notes.
+- To notice calls, Notype asks Windows which programs use the microphone and the titles of browser windows. This
+  stays on your PC. Turn it off in Settings, Meetings.
+- The calendar's private link or Google sign-in is kept in Windows Credential Manager. Notype only reads the calendar, and
+  asks its service directly. The title of the meeting and the names of those invited go to your services with its notes.
 - API keys are stored in Windows Credential Manager so they survive a restart. Turn off
   "Remember API keys" in Providers and save settings to keep them for the session only.
 - Recorded shortcuts are saved as soon as you choose Use shortcut.
@@ -189,6 +251,10 @@ apps' results. Notype writes its own times, never words, only while the
   retention off offers to delete what was already stored.
 - User-authored Typewriter letters are locally autosaved. Preferences, user-entered
   prompts and vocabulary live under `%LOCALAPPDATA%\Notype`.
+- While you dictate, programs that are playing sound go down to 5% in the Windows volume
+  mixer and get their own volume back afterwards. The PC's volume, Notype's sounds, calls
+  and a browser that uses the microphone stay as they are. Until then the old volumes are
+  noted in `lowered.json`, so they also return after a crash.
 - The optional playback-mute setting restores the audio state Notype changed when
   dictation ends. Launch at login is an opt-in current-user startup registration.
 

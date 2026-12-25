@@ -61,13 +61,13 @@ class PersistenceTests(unittest.TestCase):
 
     def test_key_survives_restart_without_save_button(self):
         app.Notype.save_key(self.window(remember_keys=True))
-        self.assertEqual(settings.load_keys(Settings.load()), ["synthetic-key", "", "backup-key"])
+        self.assertEqual(settings.load_keys(Settings.load()), ["synthetic-key", "", "backup-key", "", ""])
 
     def test_ticking_remember_is_kept_with_the_key(self):
         off = Settings(remember_keys=False)
         off.save()
         app.Notype.save_key(self.window(off, remember_keys=True))
-        self.assertEqual(settings.load_keys(Settings.load()), ["synthetic-key", "", "backup-key"])
+        self.assertEqual(settings.load_keys(Settings.load()), ["synthetic-key", "", "backup-key", "", ""])
 
     def test_key_is_not_stored_when_remember_is_off(self):
         app.Notype.save_key(self.window(Settings(remember_keys=False), remember_keys=False))
@@ -88,11 +88,11 @@ class PersistenceTests(unittest.TestCase):
         self.assertFalse(settings.FILE.exists())
 
     def test_a_key_is_shared_only_with_the_same_address(self):
-        window = SimpleNamespace(keys=[Variable("speech-key"), Variable(""), Variable("")])
+        window = SimpleNamespace(keys=[Variable("speech-key"), *[Variable("") for _ in range(4)]])
         same = Settings(backup_url=Settings().transcription_url)
-        self.assertEqual(app.Notype.provider_keys(window, same), ("speech-key", "speech-key", "speech-key"))
+        self.assertEqual(app.Notype.provider_keys(window, same), ("speech-key", "speech-key", "speech-key", ()))
         apart = Settings(backup_url="http://localhost:1/v1", cleanup_url="http://localhost:2/v1")
-        self.assertEqual(app.Notype.provider_keys(window, apart), ("speech-key", "", ""))
+        self.assertEqual(app.Notype.provider_keys(window, apart), ("speech-key", "", "", ()))
 
     def test_exact_wording_settings_become_strength_none(self):
         for old, level in ({"exact": True}, "None"), ({"exact": False}, "Light"), ({"cleanup_level": "Loud"}, "Light"):

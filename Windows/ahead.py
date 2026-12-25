@@ -10,6 +10,8 @@ from provider import ProviderError, wav_bytes
 
 SEGMENT_SECONDS = 15  # Shorter dictations are sent whole, which keeps the full context for the speech model.
 PAUSE_SECONDS = .6
+HURRY_SECONDS = 22  # Someone who hardly pauses is cut at a shorter gap from here on.
+SHORT_PAUSE = .3
 QUIET = 60  # Loudness below this is never speech.
 
 
@@ -36,9 +38,9 @@ def split(audio, limit):
 
 
 class AheadTranscriber:
-    def __init__(self, recorder, transcribe):
-        """transcribe(wav, previous_text) returns text or raises ProviderError."""
-        self.recorder, self.transcribe = recorder, transcribe
+    def __init__(self, recorder, transcribe, heard=lambda text: None):
+        """transcribe(wav, previous_text) returns text or raises ProviderError. heard(text) gets each part while recording goes on."""
+        self.recorder, self.transcribe, self.heard = recorder, transcribe, heard
         self.parts, self.failed = [], False
         self.index = self.cut = 0  # Chunks inspected, and the first chunk not yet transcribed.
         self.quiet_from = None
@@ -76,11 +78,14 @@ class AheadTranscriber:
     def step(self):
         while self.index < len(self.recorder.chunks):
             self.inspect()
-            if (self.spoken and self.quiet_from is not None
-                    and self.seconds(self.quiet_from, self.index) >= PAUSE_SECONDS
-                    and self.seconds(self.cut, self.index) >= SEGMENT_SECONDS):
-                middle = (self.quiet_from + self.index) // 2
-                self.send(middle)
+            if not self.spoken or self.quiet_from is None:
+                continue
+            length = self.seconds(self.cut, self.index)
+            pause = SHORT_PAUSE if length >= HURRY_SECONDS else PAUSE_SECONDS
+            if length >= SEGMENT_SECONDS and self.seconds(self.quiet_from, self.index) >= pause:
+                self.send((self.quiet_from + self.index) // 2)
+                if not self.failed and self.parts[-1]:
+                    self.heard(self.parts[-1])
                 return
 
     def send(self, end):

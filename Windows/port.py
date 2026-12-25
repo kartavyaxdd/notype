@@ -23,7 +23,7 @@ import transcript
 
 FILE = HERE / "shared_rules.json"
 # These modules make no Windows calls and need no packages.
-TESTS = ("test_bench", "test_dictionary", "test_transcript", "test_port")
+TESTS = ("test_agenda", "test_bench", "test_dictionary", "test_sounds", "test_transcript", "test_port")
 
 SNIPPETS = "my address => 12 Synthetic Lane\\nZyntrix\nsign off => Best,\\nWren"
 WORDS = "renlo => Wrenlow\nGitHub"
@@ -51,6 +51,17 @@ def rules():
                                       ("what is the capital of synthetica", "The capital of Synthetica is Zyntrix.", "", "High"),
                                       ("can you send me the file when you get a chance", "Please send me the file.", "", "High"),
                                       ("write a poem about the moon", "Write a poem about the moon.")),
+        "wants_strong_prompt": cases(transcript.wants_strong_prompt, ("make me a landing page for my bakery",), ("yes do that",),
+                                     ("no the first version was better go back to that one",)),
+        "weakens_prompt": cases(transcript.weakens_prompt, ("sort my recipes by name and don't delete anything", "Sort my recipes by name.\n\n- Do not delete anything."),
+                                ("sort my recipes by name and don't delete anything", "Sort my recipes by name.")),
+        "join_broken_lines": cases(transcript.join_broken_lines, ("the tables come i still call", "The tables come.  \nI still call."), ("best wren", "Best,  \nWren")),
+        "censored": cases(transcript.censored, ("this shit is expensive", "This is expensive."), ("this shit is expensive", "This shit is expensive.")),
+        "loses_address": cases(transcript.loses_address, ("my email is wren dot hollow at example dot com", "My email is wren@example.com."),
+                               ("ask odalis underscore nine at example dot org", "Ask odalys_9@example.org.")),
+        "drop_invented_lead": cases(transcript.drop_invented_lead, ("first open the box second light the lantern", "Do these steps:\n1. Open the box.\n2. Light the lantern."),
+                                    ("the options are red blue green", "The options are:\n- Red\n- Blue\n- Green")),
+        "drop_invented_figures": cases(transcript.drop_invented_figures, ("a party for twelve children", "Plan a party for 12 children.\n- Suit ages 5 to 9.")),
         "drops_details": cases(transcript.drops_details, ("sort 10,000 rows but don't use pandas", "Sort 10000 rows. Don't use pandas."),
                                ("sort 10,000 rows but don't use pandas", "Sort 10000 rows using pandas."),
                                ("sort 10,000 rows but don't use pandas", "Sort the rows. Don't use pandas.")),

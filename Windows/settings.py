@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass, field, fields
 import json
 import os
+import re
 from pathlib import Path
 
 from languages import listed
@@ -24,6 +25,7 @@ class Settings:
     transcription_model: str = TRANSCRIPTION_MODEL
     backup_url: str = ""
     backup_model: str = TRANSCRIPTION_MODEL
+    cloudflare_account: str = ""
     cleanup_url: str = BASE_URL
     cleanup_model: str = CLEANUP_MODEL
     hold: str = "Ctrl+Shift+Space"
@@ -60,6 +62,8 @@ class Settings:
     overlay_style: str = "Notch"
     overlay_display: str = "Active display"
     show_timer: bool = True
+    live_words: str = "Off"  # The service that hears the recording while it is made, only to show the words.
+    live_service: str = ""  # The one to return to when the switch on Home is turned on again.
     realtime_streaming: bool = False
     realtime_model: str = "gpt-4o-mini-transcribe"
     vision_context: bool = False
@@ -80,6 +84,11 @@ class Settings:
     learn_corrections: bool = False
     voice_profile: bool = False
     match_tone: bool = True
+    strong_prompts: bool = True  # Turn a loosely spoken request to an AI into a prompt an expert would write.
+    detect_calls: bool = True  # Offer to take notes when a calling app starts to use the microphone.
+    calls_ignored: str = ""  # Calling apps that are never asked about, separated by commas
+    remind_minutes: int = 30  # Before a meeting in the calendar. 0 is never.
+    calendar: str = ""  # How the calendar is read: "link", "google" or not at all. The secret for it is in Credential Manager.
     styles: dict = field(default_factory=dict)  # Place to a style name or the user's own words. A missing place uses Notype's default.
     place_levels: dict = field(default_factory=dict)  # Place to a cleanup strength
     rewrites: list = field(default_factory=lambda: [dict(name=name, instruction=text, shortcut="") for name, text in REWRITES])
@@ -102,6 +111,9 @@ class Settings:
         for model in (self.transcription_model, self.cleanup_model, *[self.backup_model] * bool(self.backup_url)):
             if not model.strip() or "\r" in model or "\n" in model:
                 raise ValueError("Enter a valid model name for each provider.")
+        self.cloudflare_account = self.cloudflare_account.strip()
+        if self.cloudflare_account and not re.fullmatch(r"[0-9a-fA-F]{32}", self.cloudflare_account):
+            raise ValueError("The Cloudflare account ID is 32 letters and digits.")
         parse_macros(self.macros)
         names = [item["name"].casefold() for item in self.rewrites]
         if not all(item["name"].strip() and item["instruction"].strip() for item in self.rewrites):
@@ -114,6 +126,8 @@ class Settings:
         self.transcription_language = spoken[0] if len(spoken) == 1 else ""
         if not 0 <= self.start_delay <= 500:
             raise ValueError("The shortcut start delay must be between 0 and 500 milliseconds.")
+        if not 0 <= self.remind_minutes <= 120:
+            raise ValueError("Meeting reminders come between 0 and 120 minutes before.")
         if not 0 <= self.alert_volume <= 100:
             raise ValueError("Alert volume must be between 0 and 100 percent.")
         if not 480 <= self.context_dimension <= 2048:
@@ -170,11 +184,11 @@ def credential_store():
     return WinVaultKeyring()
 
 
-KEYS = ("transcription", "cleanup", "backup")
+KEYS = ("transcription", "cleanup", "backup", "cloudflare", "google")
 
 
 def load_keys(settings):
-    keys = [os.environ.get("GROQ_API_KEY", ""), "", ""]
+    keys = [os.environ.get("GROQ_API_KEY", ""), *[""] * (len(KEYS) - 1)]
     if settings.remember_keys:
         vault = credential_store()
         for index, name in enumerate(KEYS):
@@ -193,3 +207,19 @@ def save_keys(remember, keys):
                 vault.delete_password("Notype Windows", name)
             except PasswordDeleteError:
                 pass
+
+
+def load_secret(name):
+    return credential_store().get_password("Notype Windows", name) or ""
+
+
+def save_secret(name, value):
+    credential_store().set_password("Notype Windows", name, value)
+
+
+def forget_secret(name):
+    from keyring.errors import PasswordDeleteError
+    try:
+        credential_store().delete_password("Notype Windows", name)
+    except PasswordDeleteError:
+        pass
