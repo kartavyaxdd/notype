@@ -188,6 +188,22 @@ class WidgetTests(unittest.TestCase):
         self.assertIs(pages.current, frames[0])
         self.assertEqual([frame.winfo_manager() for frame in frames], ["place", "", ""])
 
+    def test_home_page_waits_until_it_is_tall_enough_to_draw(self):
+        hero = theme.Hero(self.root, tk.StringVar(self.root), tk.StringVar(self.root))
+        hero.shortcut = ["Ctrl", "Win"]
+        for height in (1, 52, 60):
+            with patch.object(hero, "winfo_width", return_value=900), patch.object(hero, "winfo_height", return_value=height), \
+                    patch.object(theme, "keyboard") as keys:
+                hero.arrange()
+            keys.assert_not_called()
+
+    def test_keys_are_left_out_when_there_is_no_room(self):
+        for room in ((-50, 248), (1, 248), (15, 248), (40, 248), (900, 0), (900, -10), (900, 248)):
+            for parts in (["Ctrl", "Win"], ["Ctrl", "Shift", "Alt", "Space"]):
+                image, _middle, size = theme.keyboard(parts, room)
+                self.assertGreater(size, 0, room)
+                self.assertGreaterEqual(min(image.size), 1, room)
+
     def test_hidden_page_gives_up_focus(self):
         pages = theme.Pages(self.root)
         first, second = ttk.Frame(pages), ttk.Frame(pages)
