@@ -749,13 +749,15 @@ WORDS = {"recording": "I'm\n*listening.*", "processing": "Got it.\n*Typing.*"}
 
 def keyboard(parts, room, down=False):
     """The shortcut as large tilted keys that fit the room. Returns the image and the middle of the last key's face."""
+    if min(room) < 20:  # A window that is still being laid out has no room for keys.
+        return Image.new("RGB", (1, 1), PAGE), (0, 0), 1
     zoom, size = 2, min(px(150), room[1] * .8)
     font = ImageFont.truetype(str(resource_path("Fonts/SpecialElite-Regular.ttf")), round(size * .2 * zoom))
     widths = [max(size, font.getlength(part) / zoom + size * .3) for part in parts]
     gap = size * .1
     total = sum(widths) + gap * (len(parts) - 1)
     if total > room[0] * .95:
-        return keyboard(parts, (room[0], room[1] * room[0] * .94 / total), down) if room[1] > 20 else (Image.new("RGB", (1, 1), PAGE), (0, 0), 1)
+        return keyboard(parts, (room[0], room[1] * room[0] * .94 / total), down)
     margin, depth, height = size * .12, size * .06, size * .94
     whole = Image.new("RGB", (round((total + 2 * margin) * zoom), round((height + depth + 2 * margin) * zoom)), PAGE)
     draw, x = ImageDraw.Draw(whole), margin
@@ -810,9 +812,9 @@ class Hero(tk.Canvas):
     def arrange(self):
         self.pending = None
         width, height = self.winfo_width(), self.winfo_height()
-        if width < px(200):
-            return
         room = height - px(52)
+        if width < px(200) or room < px(20):  # Too small to draw; a later <Configure> tries again.
+            return
         drawn = width, height, self.verb, *self.shortcut
         if drawn == self.drawn:
             self.write()
