@@ -23,6 +23,7 @@ SILENCE_SECONDS = 2.8  # The warning is on screen within three seconds.
 CLEAR_SPEECH = 250  # Loudness no steady room noise is expected to reach.
 STALL_SECONDS = 1.5
 START_SECONDS = 5
+DEAD_SECONDS = 1  # A recording this long without any speech may come from a stream that has died.
 
 
 SEPARATOR = " · "  # Between a microphone's name and its Windows audio system
@@ -87,7 +88,7 @@ class Capture:
         self.stream = None
         self.stalled = False
         self.heard = False
-        self.floor, self.loud = math.inf, 0
+        self.floor, self.loud, self.loudest = math.inf, 0, 0.0
         self.fallback = ""  # The name of the microphone in use, when it is not the first choice.
         self.heard_at = self.started  # When the microphone last delivered anything, even silence.
 
@@ -115,6 +116,14 @@ class Capture:
     def unresponsive(self):
         """True when an unplugged or stuck microphone has stopped delivering audio. Some need a while to begin."""
         return not self.limited and time.monotonic() - self.heard_at > (STALL_SECONDS if self.chunks else START_SECONDS)
+
+    def doubtful(self):
+        """True when the stream may be dead: it brought nothing, or no speech, for longer than a brief key press."""
+        return not self.heard and time.monotonic() - self.started >= DEAD_SECONDS
+
+    def muted(self):
+        """True when every sample was zero. Even a quiet room is louder, so the microphone is off, blocked or the wrong one."""
+        return self.seconds() >= DEAD_SECONDS and not self.loudest
 
     def problem(self):
         """What the user should know about a recording that has gaps or ended early, as a title and a line of text."""
@@ -146,7 +155,8 @@ class Microphone:
         self.fallback = ""
         self.warm = False
         self.rate = 0
-        self.connected = connected()
+        self.connected = connected()  # What PortAudio's list was made from. None: make a new list before opening anything.
+        self.releasing = None  # The thread that is closing a stuck stream.
 
     def configure(self, setting, warm):
         with self.gate:
@@ -164,9 +174,11 @@ class Microphone:
             now, found = time.time(), connected()
             slept, before = now - before > 15, now  # Streams rarely survive the PC's sleep.
             with self.gate:
-                if not self.warm and self.capture is None and not self.running and not self.closed.is_set():
+                if not (self.warm or self.capture or self.running or self.closing() or self.closed.is_set()):
                     if self.stream and (slept or found != self.connected):
                         self.close()
+                    if slept:
+                        self.connected = failed = None  # The names may be the same, but PortAudio's devices are from before.
                     if not self.stream and found and found != failed:
                         try:
                             self.open(run=False)
@@ -178,12 +190,16 @@ class Microphone:
             if self.closed.wait(2):
                 return
 
+    def closing(self):
+        """True while a stuck stream is being closed. Restarting PortAudio under it could crash."""
+        return self.releasing is not None and self.releasing.is_alive()
+
     def refresh(self):
         """Let PortAudio see what was plugged in or removed. That takes a moment, so only when something was."""
         now = connected()
         if now != self.connected and self.stream and not self.running:
             self.close()
-        if now != self.connected and not self.stream and not AudioPlayer.playing:
+        if now != self.connected and not self.stream and not AudioPlayer.playing and not self.closing():
             sd._terminate()
             sd._initialize()
             self.connected = now
@@ -272,6 +288,7 @@ class Microphone:
             capture.limited = capture.bytes_recorded >= capture.limit_bytes - 1
             capture.overflow |= bool(status.input_overflow)
             level = loudness(pcm)
+            capture.loudest = max(capture.loudest, level)
             capture.level = min(1.0, level / 8192)
             if not capture.heard:
                 capture.listen(level, len(pcm))
@@ -299,6 +316,12 @@ class Microphone:
             # A second choice is not kept, so the next recording looks for the first one again.
             if capture.stalled or capture.fallback:
                 self.close(capture.stalled)
+            elif capture.doubtful():  # Windows reports no error for a stream that died, so never trust this one again.
+                self.connected = None
+                try:
+                    self.close(not capture.chunks)
+                except (sd.PortAudioError, OSError):
+                    pass
             elif not self.warm and self.running:
                 self.running = False
                 try:
@@ -321,8 +344,7 @@ class Microphone:
                 session.cancel()
         self.release(stream, stuck)
 
-    @staticmethod
-    def release(stream, stuck):
+    def release(self, stream, stuck):
         def abandon():
             try:
                 stream.abort()
@@ -330,7 +352,8 @@ class Microphone:
             except sd.PortAudioError:
                 pass
         if stream and stuck:  # Its driver may never answer, so do not wait for it.
-            threading.Thread(target=abandon, daemon=True).start()
+            self.releasing = threading.Thread(target=abandon, daemon=True)
+            self.releasing.start()
         elif stream:
             try:
                 stream.stop()

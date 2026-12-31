@@ -2009,7 +2009,9 @@ class Notype:
             self.writer_target = None
             self.original_control = None
             self.overlay.finish(False, "No speech")
-            self.set_status("Ready to dictate", "No speech detected.")
+            muted = self.current is not None and self.current.recorder.muted()
+            self.set_status("Ready to dictate", "The microphone sent only silence. Check that it is not muted, and which one is chosen in General."
+                            if muted else "No speech detected.")
             self.processing = False
             return
         self.last_text, self.last_spoken = text, "" if result.pieces else result.spoken
