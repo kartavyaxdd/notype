@@ -56,6 +56,14 @@ class DeadStreamTests(unittest.TestCase):
         self.assertIs(first, self.dictate(SILENCE, .5))
         self.assertIs(first, self.dictate(SPEECH, 2))
 
+    def test_a_microphone_that_begins_late_is_kept(self):
+        capture = self.microphone.start("Default")
+        self.now += 1.8
+        self.microphone.receive(SPEECH, 320, None, FINE)
+        self.microphone.detach(capture)
+        self.microphone.rest(capture)
+        self.assertIs(self.microphone.stream, capture.stream)
+
     def test_waking_up_renews_the_device_list_as_well_as_the_stream(self):
         self.dictate(SPEECH, 2)
         audio.sd._initialize.reset_mock()

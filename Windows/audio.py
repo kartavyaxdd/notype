@@ -118,8 +118,9 @@ class Capture:
         return not self.limited and time.monotonic() - self.heard_at > (STALL_SECONDS if self.chunks else START_SECONDS)
 
     def doubtful(self):
-        """True when the stream may be dead: it brought nothing, or no speech, for longer than a brief key press."""
-        return not self.heard and time.monotonic() - self.started >= DEAD_SECONDS
+        """True when the stream may be dead: it brought nothing, or no speech, for longer than a brief key press.
+        Microphones that begin late are judged by the sound they brought, not by the time they took."""
+        return not self.heard and (self.seconds() if self.chunks else time.monotonic() - self.started) >= DEAD_SECONDS
 
     def muted(self):
         """True when every sample was zero. Even a quiet room is louder, so the microphone is off, blocked or the wrong one."""
