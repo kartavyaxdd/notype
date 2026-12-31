@@ -36,7 +36,7 @@ Notype is small and honest. It's a native Mac app, not a web wrapper. It uses yo
 <details open>
 <summary><strong>macOS</strong> (Apple Silicon + Intel, macOS 13+)</summary>
 
-> 🔁 **Launch week:** I hope you reposted! As soon as we hit 500 reposts, I'll DM you the download link.
+> ⬇️ **[Download Notype.dmg](https://notype.io/Notype.dmg)** (macOS 13+)
 
 Open `Notype.dmg`, drag Notype into Applications, then right-click it and choose **Open** the first time.
 
@@ -52,11 +52,13 @@ make run
 <details>
 <summary><strong>Linux</strong> (development preview, Rust + GTK4)</summary>
 
-> 🔁 **Launch week:** I hope you reposted! As soon as we hit 500 reposts, I'll DM you the download link.
+> ⬇️ **[Download notype-linux.deb](https://notype.io/notype-linux.deb)** (Ubuntu 24.04+ / Debian 13+)
 
 Built by [@SidhCodez](https://github.com/SidhCodez). Developed on Ubuntu (GNOME, Wayland). Other desktops are not fully tested yet.
 
 **Download:** the `.deb` (Ubuntu 24.04+ / Debian 13+, x86-64) installs with `sudo apt install ./notype-linux.deb`, then run `notype-linux` or open Notype from your app menu. Then do step 3 below.
+
+> **On Wayland:** the global shortcut needs your desktop's GlobalShortcuts portal (recent GNOME and KDE have it). If the shortcut doesn't fire, use the **Record** button. Wayland also blocks apps from typing into other windows, so Notype inserts text only where the app supports accessibility (turn on insertion in Settings); everywhere else, your text is copied so you can paste it with Ctrl+V. Thanks to [@SidhCodez](https://github.com/SidhCodez) for testing this on real hardware.
 
 **Or build it from source:**
 
@@ -83,7 +85,7 @@ Want a `.deb` you can install? See [docs/linux/INSTALLATION.md](./docs/linux/INS
 <details>
 <summary><strong>Windows</strong> (development preview, Python)</summary>
 
-> 🔁 **Launch week:** I hope you reposted! As soon as we hit 500 reposts, I'll DM you the download link.
+> ⬇️ **[Download Notype-Windows.exe](https://github.com/nishant-Tiwari24/notype/releases/download/windows-preview-2026-12-22/Notype-Windows.exe)** (Windows 10/11)
 
 Built by [@kartavyaxdd](https://github.com/kartavyaxdd).
 
@@ -281,12 +283,21 @@ Then your response would be ONLY the cleaned up text, so here your response is O
 
 There is no Notype server, no account and no tracking. The only data that leaves your computer is the API call to the transcription and LLM provider you configured. API keys are stored in the macOS Keychain. Settings and the Typewriter's drafts stay on your Mac.
 
+Notype does keep a local Run Log on your Mac, in Application Support, with up to 500 recent runs. Depending on the session, an entry can include the audio recording, raw and cleaned transcripts, selected text, processing prompts, app and window details, context summaries and screenshots, and your custom vocabulary. You can see the Run Log in Settings and clear it there. Audio and text, plus any context you turned on, are sent only to the provider you configured, so check that provider's data policy before dictating anything sensitive.
+
 ## Contributing
 
 Notype now runs on three platforms thanks to its contributors:
 
 - [@SidhCodez](https://github.com/SidhCodez): the native Linux client
-- [@kartavyaxdd](https://github.com/kartavyaxdd): the Windows client
+- [@kartavyaxdd](https://github.com/kartavyaxdd): the Windows client and its notch overlay
+- [@rittikraushan](https://github.com/rittikraushan): fixed `<think>` handling, RichEdit text offsets and the mini Typewriter sync in the Windows client
+- [@aspire488](https://github.com/aspire488): documented what the local Run Log keeps
+- [@Niral-09](https://github.com/Niral-09): fixed shortcuts and text insertion on GNOME Wayland
+- [@Ritik-infinity](https://github.com/Ritik-infinity): made the website's mobile menu keyboard and screen-reader friendly
+- [@jboiie](https://github.com/jboiie): stopped voice routing from misfiring mid-sentence, kept correct cleanups that drop filler, and routed to more Windows apps
+- [@SpanzZzy](https://github.com/SpanzZzy): made the website's mobile menu collapse, scroll and stay in place
+- [@Siddardha-CH](https://github.com/Siddardha-CH): brought multilingual subtitle-credit filtering to Linux
 
 Testing the Linux and Windows previews on real machines is especially welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) to set up, build, test and open a pull request.
 

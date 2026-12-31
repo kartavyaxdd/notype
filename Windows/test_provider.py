@@ -1,14 +1,23 @@
 import io
 import json
 import unittest
-import urllib.error
 import wave
 from unittest.mock import patch
 
-from provider import BASE_URL, ProviderError, cleanup, request_json, transcribe, validate_url, wav_bytes
+from prompts import FORMAT_PROMPT
+from provider import BASE_URL, ProviderError, cleanup, completion_text, request_json, transcribe, validate_url, wav_bytes
 
 
 class ProviderTests(unittest.TestCase):
+    def test_characters_that_only_look_normal_become_normal(self):
+        import provider
+        answer = {"choices": [{"message": {"content": "A user\u2011friendly page for 3\u202fMarch\u200b, \u0915\u094d\u200d\u0937"}}]}
+        self.assertEqual(provider.completion_text(answer), "A user-friendly page for 3 March, \u0915\u094d\u200d\u0937")
+
+    def test_a_short_announced_list_is_not_kept_as_sentences(self):
+        self.assertIn("Never split one or two sentences, except to write a list.", FORMAT_PROMPT)
+        self.assertIn("even when the speaker misnames the number of items", FORMAT_PROMPT)
+
     def test_wav_format(self):
         pcm = b"\x00\x00\x01\x00"
         with wave.open(io.BytesIO(wav_bytes(pcm, 16000)), "rb") as audio:
@@ -58,15 +67,34 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             cleanup("text", "test-key")
 
-    @patch("provider.urllib.request.build_opener")
-    def test_forbidden_reason_is_sanitized(self, opener):
-        opener.return_value.open.side_effect = urllib.error.HTTPError(
-            BASE_URL, 403, "Forbidden", {}, io.BytesIO(b'{"error":{"code":"permissions_error","message":"private fixture"}}'))
+    @patch("provider.exchange", return_value=(
+        403, {}, b'{"error":{"code":"permissions_error","message":"private fixture"}}'))
+    def test_forbidden_reason_is_sanitized(self, _):
         with self.assertRaises(ProviderError) as raised:
             request_json("/audio/transcriptions", "test-key", b"audio", "audio/wav")
         self.assertIn("Speech transcription", str(raised.exception))
         self.assertIn("selected model is restricted", str(raised.exception))
         self.assertNotIn("private fixture", str(raised.exception))
+
+    def test_think_tag_stripping_and_empty_rejection(self):
+        def payload(content):
+            return {"choices": [{"message": {"content": content}}]}
+
+        self.assertEqual(
+            completion_text(payload("<think>hidden</think> Visible output"), "qwen/qwen3.8-27b"),
+            "Visible output",
+        )
+        self.assertEqual(
+            completion_text(payload("<think>one</think>\n<think>two</think>\nResult"), "deepseek-r1"),
+            "Result",
+        )
+        self.assertEqual(
+            completion_text(payload("Ordinary output with a later <think> marker"), "qwen/qwen3.8-27b"),
+            "Ordinary output with a later <think> marker",
+        )
+        for empty_reply in ("<think>reasoning only</think>", "<think>unfinished"):
+            with self.assertRaises(ProviderError):
+                completion_text(payload(empty_reply), "qwen/qwen3.8-27b")
 
 
 if __name__ == "__main__":
