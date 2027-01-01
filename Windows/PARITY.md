@@ -8,7 +8,7 @@ format are carried over from the original project.
 | macOS surface | Windows equivalent |
 | --- | --- |
 | Menu bar, lifecycle, startup | Notification-area menu, single instance, reopen/settings, launch at login |
-| Fourteen-step onboarding | Matching setup sequence with Windows microphone settings, shortcut recording and live provider test |
+| Fourteen-step onboarding | Five steps: key, microphone with Windows access, shortcut recording, live test dictation and summary; the other options are in Settings |
 | Hold, tap, Paste Again, custom shortcuts | Native global hotkeys, optional keyboard hook for specific modifier sides and modifier-only chords, disable options, start delay, double-tap lock, hold-to-toggle, per-shortcut cleanup |
 | Audio capture and overlay | PortAudio input, microphone selection, bounded WAV uploads, waveform, notch/pill/compact overlay with processing and outcome feedback, timer, active/primary/individual display, alert sounds, volume, optional playback mute |
 | Bluetooth microphone warmup | Explicitly enabled idle input stream on Windows; idle samples are discarded and normal capture remains the fallback |

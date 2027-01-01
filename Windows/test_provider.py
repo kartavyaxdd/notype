@@ -76,6 +76,28 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("selected model is restricted", str(raised.exception))
         self.assertNotIn("private fixture", str(raised.exception))
 
+    def test_a_refused_network_is_told_apart_from_a_key_or_a_model(self):
+        def refused(status, body, base=BASE_URL):
+            with patch("provider.exchange", return_value=(status, {"Retry-After": "3600"}, body)), self.assertRaises(ProviderError) as raised:
+                request_json("/models", "test-key", None, "application/json", base)
+            return raised.exception
+        groq = b'{"error":{"message":"Access denied. Please check your network settings."}}'
+        for body in (groq, b"error code: 1010", b"<html>Error code: 1020</html>"):
+            error = refused(403, body)
+            self.assertEqual((error.blocked, error.unavailable, error.brief), ("Groq", True, "Groq blocks this network"))
+            self.assertIn("Turn the VPN off", str(error))
+            self.assertLessEqual(error.retry_after, 15)  # Switching the VPN off works almost at once.
+        self.assertEqual(refused(403, groq, "https://private.example/v1").blocked, "The provider")
+        for status, body in (
+            (401, groq), (403, b'{"error":{"code":"permissions_error","message":"Access denied. Please check your network settings."}}'),
+            (403, b'{"error":{"code":"permissions_error","message":"error code: 1010"}}'), (403, b'{"error":{"message":"error code: 1010"}}'),
+            (403, b'{"error":{"message":"private fixture: access denied"}}'), (403, b'{"error":{"message":null}}'),
+            (403, b'{"error":"text"}'), (403, b"[]"), (403, b""), (403, b"error code: 10100"),
+        ):
+            error = refused(status, body)
+            self.assertEqual((error.blocked, error.unavailable), ("", False), body)
+            self.assertNotIn("private fixture", str(error))
+
     def test_think_tag_stripping_and_empty_rejection(self):
         def payload(content):
             return {"choices": [{"message": {"content": content}}]}

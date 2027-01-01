@@ -136,21 +136,31 @@ def write(image, x, y, text, font, fill, anchor="mm"):
     image.paste(ImageColor.getrgb(fill), (round(x) + left, round(y) + top), mask)
 
 
+def typeface(size, weight):
+    """Figtree starts at its thinnest weight, which is hard to read in light letters on black."""
+    font = ImageFont.truetype(str(resource_path("Fonts/Figtree.ttf")), size)
+    font.set_variation_by_axes([weight])
+    return font
+
+
 class RecordingOverlay:
     """Notch: a black tab hanging from the top edge, as on the Mac. Pill and Compact float above the taskbar."""
 
     WEIGHTS = (.35, .55, .75, .9, 1.0, .9, .75, .55, .35)
-    CREAM = "#ffffeb"
+    CREAM, MINT, AMBER = "#ffffeb", "#6fc6a9", "#ffc24b"  # Words, what went well, and what needs the user
     MARGIN = 14
     HOLD = {"done": .8, "error": 1.6, "notice": 3.2}
     NOTICE = 60  # Height with two lines of text
-    LINE, WIDE = 19, 300  # Height and greatest width of a line of live words
+    LINE, WIDE = 19, 320  # Height and greatest width of a line of live words
+    WIDEST = 440  # A notice never grows wider than this
+    SLOW, PATIENCE = 4, "Still working. Your words are safe."  # Seconds of processing before it says so
 
     def __init__(self, _root):
         self.visible = False
         self.shown = False
         self.ground = None, None  # The shape of the last frame, and its picture
         self.caption = ""
+        self.slow = ""  # What it says below the carriage while processing.
         self.phase = "recording"
         self.width = self.height = 1
         self.x = self.y = 0
@@ -167,8 +177,8 @@ class RecordingOverlay:
                                                  0, 0, self.width, self.height, None, None, self.instance, None)
         self.sampling = 3 if scale() < 1.5 else 2
         try:
-            self.font, self.medium, self.large = (ImageFont.truetype(str(resource_path("Fonts/Figtree.ttf")), round(size * scale() * self.sampling))
-                                     for size in (12, 14, 17))
+            self.font, self.medium, self.large = (typeface(round(size * scale() * self.sampling), weight)
+                                                 for size, weight in ((13, 600), (14, 500), (17, 600)))
         except OSError:
             self.font = self.medium = self.large = ImageFont.load_default()
         self.notices = []
@@ -181,13 +191,27 @@ class RecordingOverlay:
             return 3
         return user32.DefWindowProcW(handle, message, wparam, lparam)
 
-    def notice(self, title, text, target, settings):
-        """Show two lines in the user's chosen style, once any dictation on screen has finished."""
-        if settings.show_overlay and self.handle:
-            self.notices.append((title, text if len(text) <= 32 else text[:31] + "…", target, settings))
+    def notice(self, title, text, target, settings, good=None, now=False):
+        """Show two lines in the user's chosen style, once any dictation on screen has finished. The title is amber unless the news is good.
+        now: while text is being written, say the title below the carriage instead of waiting for the end."""
+        if now and self.visible and self.phase == "processing":
+            self.reassure(title)
+        elif settings.show_overlay and self.handle:
+            if good is None:
+                good = title.startswith("New word") or title == "Cancelled" or text.startswith("Copied.")
+            self.notices.append((self.shorten(self.font, title), self.shorten(self.large, text), target, settings, good))
+
+    def shorten(self, font, text):
+        """End a text that is too wide with an ellipsis."""
+        if self.breadth(font, text) <= self.WIDEST:
+            return text
+        while text and self.breadth(font, text + "…") > self.WIDEST:
+            text = text[:-1].rstrip()
+        return text + "…"
 
     def open_notice(self):
-        self.title, self.text, target, settings = self.notices.pop(0)
+        self.title, self.text, target, settings, good = self.notices.pop(0)
+        self.title_color = self.MINT if good else self.AMBER
         self.show(target, settings, "notice")
 
     def show(self, target, settings, phase="recording"):
@@ -212,7 +236,7 @@ class RecordingOverlay:
             self.high.value = self.NOTICE if phase == "notice" else self.tall
             self.wide = Spring(self.widths[phase] * .7, .3, .8)
             self.phase = ""
-        self.caption, self.problem, self.reading = "", False, False
+        self.caption, self.problem, self.reading, self.slow = "", False, False, ""
         self.words, self.born, self.lines, self.widest, self.roll = [], [], 0, 0, Spring(0, .26)
         self.fit()
         self.bars = [Spring(0, .18 + abs(index - 4) * .015, .88) for index in range(9)]
@@ -236,7 +260,7 @@ class RecordingOverlay:
         """Show a line of text below the waveform while recording goes on. An empty line removes it."""
         if not self.visible or self.phase != "recording" or caption == self.caption:
             return
-        self.caption, self.caption_color, self.problem = caption, "#f0c6a0" if problem else "#a9c9bd", problem
+        self.caption, self.caption_color, self.problem = caption, self.AMBER if problem else "#a9c9bd", problem
         self.make_room()
 
     def live(self, text):
@@ -268,9 +292,15 @@ class RecordingOverlay:
         self.widths["recording"] = max(self.narrow, wanted)
         self.fit()
 
+    def reassure(self, text=PATIENCE):
+        """Say below the carriage that a long wait has not lost anything, or why a press did nothing."""
+        self.slow, self.tall = text, self.NOTICE
+        self.widths["processing"] = self.breadth(self.font, text)
+        self.fit()
+
     def enter(self, phase):
-        if (self.caption or self.reading) and phase != "recording":
-            self.caption, self.reading, self.tall = "", False, self.base
+        if (self.caption or self.reading or self.slow) and phase != "recording":
+            self.caption, self.reading, self.slow, self.tall = "", False, "", self.base
         if phase == "leaving":
             self.drawn = self.phase  # What is on the tab rides out with it.
         else:
@@ -293,6 +323,9 @@ class RecordingOverlay:
             if sent:
                 self.widths["done"] = self.breadth(self.font, message) + 26 if message else 64
                 self.fit()
+            else:
+                self.widths["error"] = max(150, self.breadth(self.font, message))
+                self.fit()
             self.enter("done" if sent else "error")
 
     def hide(self):
@@ -309,6 +342,8 @@ class RecordingOverlay:
         step, self.last = min(now - self.last, .05), now
         if self.phase in self.HOLD and now - self.since > self.HOLD[self.phase]:
             self.enter("leaving")
+        if self.phase == "processing" and not self.slow and now - self.since >= self.SLOW:
+            self.reassure()
         leaving = self.phase == "leaving"
         if theme.motion_enabled():
             self.present.update(0 if leaving else 1, step)
@@ -370,6 +405,10 @@ class RecordingOverlay:
             if self.timer:
                 self.draw_timer(image, draw, middle, half, center, zoom, now, appear, face)
         elif self.drawn in ("processing", "done"):
+            grown = min(1.0, max(0.0, (self.high.value - self.base) / (self.NOTICE - self.base)))
+            center -= 10 * zoom * grown  # The carriage makes room for the line below it.
+            if self.slow and grown > .6 and self.wide.value > self.widths["processing"] - 20:
+                write(image, middle, center + 24 * zoom, self.slow, self.font, mix(face, self.CREAM, (grown - .6) / .4))
             if self.before == "recording" and fading:  # The voice settles into the rail.
                 self.draw_wave(draw, middle, center, zoom, mix(face, self.CREAM, fading))
                 if self.timer:
@@ -383,9 +422,9 @@ class RecordingOverlay:
             if words and solid > .9:  # The tick has left the place where they appear.
                 write(image, middle + 11 * zoom, center, words, self.font, mix(face, "#d8efe0", (solid - .9) / .1))
         elif self.drawn == "error":
-            write(image, middle, center, self.message, self.font, mix(face, "#f0b8ae", appear))
+            write(image, middle, center, self.message, self.font, mix(face, self.AMBER, appear))
         elif self.drawn == "notice":
-            write(image, middle, center - 11 * zoom, self.title, self.font, mix(face, "#6fc6a9", appear))
+            write(image, middle, center - 11 * zoom, self.title, self.font, mix(face, self.title_color, appear))
             write(image, middle, center + 10 * zoom, self.text, self.large, mix(face, self.CREAM, appear))
         return image.convert("RGBa").reduce(self.sampling)  # Layered windows need premultiplied color.
 
@@ -429,7 +468,7 @@ class RecordingOverlay:
 
     def draw_spark(self, draw, middle, center, zoom, progress, face):
         """Short strokes that fly from the tick the moment the words land."""
-        out, color = 1 - (1 - progress) ** 3, mix("#6fc6a9", face, progress)
+        out, color = 1 - (1 - progress) ** 3, mix(self.MINT, face, progress)
         for index in range(8):
             turn = math.pi / 4 * index + .39
             near, far = (8 + 4 * out) * zoom, (9 + 6 * min(1, out * 1.25)) * zoom
@@ -448,7 +487,7 @@ class RecordingOverlay:
         points = [(middle + (self.slide.value + between(x, tick_x, melt) * appear) * zoom, center + tick_y * melt * appear * zoom)
                   for x, (tick_x, tick_y) in zip((-3.8, 0, 3.8), ((-6, 0), (-1.5, 4.5), (6.5, -4.5)))]
         thick = max(1, round(between(8.4, 2.4, solid) * zoom * appear))
-        color, reach = mix("#9e6b42", "#6fc6a9", solid), (thick - 1) / 2
+        color, reach = mix("#9e6b42", self.MINT, solid), (thick - 1) / 2
         draw.line(points, fill=color, width=thick)
         for x, y in points:  # Round ends and a round bend
             draw.ellipse((x - reach, y - reach, x + reach, y + reach), fill=color)

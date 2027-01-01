@@ -82,6 +82,37 @@ class InputTests(unittest.TestCase):
                 self.assertEqual([key.vk for key in keys], expected)
                 self.assertEqual([key.flags & 2 for key in keys], [0, 0, 2, 2])
 
+    def test_a_program_with_more_rights_is_recognized(self):
+        for levels, expected in (((0x3000, 0x2000), True), ((0x4000, 0x3000), True), ((0x2000, 0x2000), False),
+                                 ((0x1000, 0x2000), False), ((0x3000, 0x3000), False), ((None, 0x2000), None),
+                                 ((0x3000, None), None)):
+            with self.subTest(levels=levels), patch("windows_input.user32.GetWindowThreadProcessId", return_value=7), \
+                    patch("windows_input.integrity_level", side_effect=levels), \
+                    patch("windows_input.kernel32") as kernel32:
+                kernel32.OpenProcess.return_value = 55
+                self.assertIs(windows_input.runs_elevated(10), expected)
+                kernel32.CloseHandle.assert_called_once_with(55)
+
+    def test_a_program_that_cannot_be_asked_is_unknown_not_elevated(self):
+        with patch("windows_input.user32.GetWindowThreadProcessId", return_value=7) as window, \
+                patch("windows_input.kernel32") as kernel32:
+            kernel32.OpenProcess.return_value = None  # Access denied.
+            self.assertIsNone(windows_input.runs_elevated(10))
+            window.return_value = 0  # The window has closed.
+            self.assertIsNone(windows_input.runs_elevated(10))
+            self.assertIsNone(windows_input.runs_elevated(None))
+            kernel32.CloseHandle.assert_not_called()
+
+    def test_the_level_of_a_running_process_can_be_read(self):
+        self.assertGreater(windows_input.integrity_level(windows_input.kernel32.GetCurrentProcess()), 0)
+        with patch("windows_input.advapi32") as advapi32, patch("windows_input.kernel32") as kernel32:
+            advapi32.OpenProcessToken.return_value = 0
+            self.assertIsNone(windows_input.integrity_level(5))
+            kernel32.CloseHandle.assert_not_called()
+            advapi32.OpenProcessToken.return_value, advapi32.GetTokenInformation.return_value = 1, 0
+            self.assertIsNone(windows_input.integrity_level(5))
+            kernel32.CloseHandle.assert_called_once()
+
     def test_a_console_window_is_a_terminal_whatever_runs_in_it(self):
         def kind(_handle, buffer, _length):
             buffer.value = "ConsoleWindowClass"

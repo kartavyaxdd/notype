@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 user32 = ct.WinDLL("user32", use_last_error=True)
 kernel32 = ct.WinDLL("kernel32", use_last_error=True)
+advapi32 = ct.WinDLL("advapi32", use_last_error=True)
 
 
 class KeyboardInput(ct.Structure):
@@ -69,6 +70,15 @@ kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.OpenProcess.restype = wt.HANDLE
 kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ct.POINTER(wt.DWORD)]
 kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+kernel32.GetCurrentProcess.restype = wt.HANDLE
+advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ct.POINTER(wt.HANDLE)]
+advapi32.OpenProcessToken.restype = wt.BOOL
+advapi32.GetTokenInformation.argtypes = [wt.HANDLE, ct.c_int, ct.c_void_p, wt.DWORD, ct.POINTER(wt.DWORD)]
+advapi32.GetTokenInformation.restype = wt.BOOL
+advapi32.GetSidSubAuthorityCount.argtypes = [ct.c_void_p]
+advapi32.GetSidSubAuthorityCount.restype = ct.POINTER(ct.c_ubyte)
+advapi32.GetSidSubAuthority.argtypes = [ct.c_void_p, wt.DWORD]
+advapi32.GetSidSubAuthority.restype = ct.POINTER(wt.DWORD)
 user32.IsWindowVisible.argtypes = [wt.HWND]
 user32.IsWindowVisible.restype = wt.BOOL
 user32.IsIconic.argtypes = [wt.HWND]
@@ -355,6 +365,37 @@ def window_metadata(target):
             and kind.value == "ConsoleWindowClass"):
         name = "conhost"  # A console window goes by the name of the program running in it.
     return name, title.value[:200]
+
+
+def integrity_level(process):
+    """How trusted Windows considers an open process, such as 0x2000 for normal and 0x3000 for administrator. None when unknown."""
+    token = wt.HANDLE()
+    if not advapi32.OpenProcessToken(process, 0x0008, ct.byref(token)):  # TOKEN_QUERY
+        return None
+    try:
+        label, length = (ct.c_void_p * 16)(), wt.DWORD()  # Starts with a pointer to the security identifier that follows.
+        if not advapi32.GetTokenInformation(token, 25, label, ct.sizeof(label), ct.byref(length)):  # TokenIntegrityLevel
+            return None
+        count = advapi32.GetSidSubAuthorityCount(label[0])[0]
+        return advapi32.GetSidSubAuthority(label[0], count - 1)[0] if count else None
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def runs_elevated(target):
+    """Whether Windows blocks Notype's input to this top-level window because its program has more rights. None when unknown."""
+    handle = target[0] if isinstance(target, tuple) else target
+    process = wt.DWORD()
+    if not handle or not user32.GetWindowThreadProcessId(handle, ct.byref(process)):
+        return None
+    access = kernel32.OpenProcess(0x1000, False, process.value)
+    if not access:
+        return None  # Protected programs and other accounts refuse this too, so it proves nothing.
+    try:
+        theirs, ours = integrity_level(access), integrity_level(kernel32.GetCurrentProcess())
+    finally:
+        kernel32.CloseHandle(access)
+    return None if theirs is None or ours is None else theirs > ours
 
 
 def activate_app(app):

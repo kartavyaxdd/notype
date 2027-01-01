@@ -97,6 +97,24 @@ class EndToEndTests(Harness):
         self.assertIn(SPEECH, self.server.recordings[-1])
         self.assertTrue(capture.stalled and self.notices())
 
+    def test_a_second_dictation_during_the_first_arrives_after_it(self):
+        self.server.hold = SPEECH_PATH
+        self.record()
+        self.app.finish()
+        self.assertTrue(self.server.reached.wait(5))
+        second = self.record((SPEECH, SPEECH))
+        self.app.finish()
+        self.assertIsNone(self.app.recorder)
+        self.app.pump()
+        self.assertEqual(len(self.server.recordings), 1)  # One at a time, so the order is certain.
+        self.server.hold = None
+        self.server.gate.set()
+        with patch.object(app, "PASTE_SECONDS", 0):
+            self.settle()
+            self.settle()
+        self.assertEqual(self.typed, [(WRITTEN, HERE)] * 2)
+        self.assertIn(b"".join(second.chunks), self.server.recordings[-1])
+
     def test_escape_at_every_stage(self):
         for stage in ("recording", SPEECH_PATH, CLEANUP_PATH, "inserting"):
             with self.subTest(stage=stage):

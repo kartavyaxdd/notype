@@ -1,7 +1,7 @@
 """Notype's Windows desktop application and dictation pipeline."""
 
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import hashlib
@@ -25,7 +25,8 @@ from PIL import Image, ImageDraw, ImageTk
 import pystray
 
 from assistant import Preview
-from context import ContextTask, Snapshot, capture, field_text, insertion_target, reactivate_original, select_text, strayed, warm_up
+from context import (LIMIT, ContextTask, Snapshot, ask, capture, field_text, insertion_target, reactivate_original, select_text, strayed,
+                     warm_up, within)
 from ahead import AheadTranscriber
 from audio import SPEAKER, AudioMute, AudioPlayer, Microphone, alert, preferred
 from branding import app_icon, register_fonts
@@ -58,11 +59,21 @@ from voice_profile import ProfilePage, VoiceProfile
 from updater import check_release, current_version, install_download, trusted_download
 from windows_input import (PASTING_TERMINALS, TERMINAL_PASTE, Hotkey, SingleInstance, get_shortcuts, idle_seconds, modifiers_released,
                            activate_app, activate_window, focused_target, native_field, press_enter, replace_native, restore_window,
-                           running_apps, select_native, type_text, window_metadata)
+                           running_apps, runs_elevated, select_native, type_text, window_metadata)
 
+ADMINISTRATOR = "This app runs as administrator"
 SHORTCUTS = ("hold", "toggle", "paste", "ask", "undo")
 KEEP_SECONDS = 600  # How long a failed or cancelled recording can be brought back.
+GLANCE = .03  # How long the window itself waits for another program. After that it looks again every 15 ms.
+KEY_TRIES = 1500  # Text waits up to a minute, 40 ms at a time, for the shortcut keys to be released.
+PASTE_SECONDS = .5  # A busy app needs a moment to read what was pasted, before the next text takes its place.
+PLACE_SECONDS = 5  # How long text waits for a slow app to say where it may go, when it is not certain that nothing changed.
+FIELD_SECONDS = 2  # How long a finished recording waits to hear whether it was made in a password field.
 CONNECTION = ("transcription_url", "transcription_model", "backup_url", "backup_model", "cloudflare_account", "cleanup_url", "cleanup_model", "fallback_model")
+
+
+class FieldUnknown(ProviderError):
+    brief = "Couldn't check that field"
 
 
 @dataclass
@@ -82,6 +93,19 @@ class Dictation:
     control: object = None
     kept_at: float = 0.0
     delivered: bool = False  # Its text has arrived, so Paste Again has the words.
+    writer: object = None  # The editor in Notype's own window that it was spoken into.
+    follows: bool = False  # It was spoken while an earlier one was still being written.
+    older: object = None  # A recording kept before this one, which would be lost when this one is kept too.
+    field: object = None  # A Future, until it is known that this is not a password field. Nothing may be sent before that.
+
+    def check(self, seconds=0):
+        """Take over what the field check found, or raise when it found nothing."""
+        if not wait([self.field], seconds).done or self.field.exception():
+            raise FieldUnknown("The app did not say in time whether this is a password field, so nothing was sent.")
+        found = self.field.result()
+        self.snapshot = replace(found, control=None, title=self.snapshot.title, place=self.snapshot.place)
+        if not found.password:
+            self.control, self.field = found.control, None
 
 
 @dataclass(frozen=True)
@@ -134,6 +158,10 @@ def tray_image(state):
 
 class Notype:
     caption = None, "", 0.0  # The recording, its latest words, and since when
+    sent_at = 0.0
+    queued = None  # A finished recording whose turn comes when the one before it is where it belongs.
+    writer = None
+    unsaved = ()  # Runs to save once the text is where it belongs: encrypting one takes up to a quarter of a second.
 
     def __init__(self, root, instance=None):
         self.root = root
@@ -377,7 +405,9 @@ class Notype:
         self.options["live_words"].set(self.settings.live_words)
         if self.recorder is None or self.session is None:
             return
-        if on:
+        if self.session.field is not None:  # They start, or not, once the field is checked.
+            self.session.settings.live_words = self.settings.live_words
+        elif on:
             self.recorder.live = self.live_words(self.settings, self.provider_keys(self.settings)[3], self.recorder, self.session.context_task)
         else:
             if self.recorder.live:
@@ -908,8 +938,9 @@ class Notype:
         def fetch():
             try:
                 self.messages.put(("models", (group, models(key, base))))
-            except (ProviderError, ValueError):
-                self.messages.put(("models_error", group))
+            except (ProviderError, ValueError) as error:
+                self.messages.put(("models_error", str(error) if getattr(error, "blocked", "") else
+                                   "Could not validate the provider. Check the API key and URL."))
         threading.Thread(target=fetch, daemon=True).start()
 
     def check_spare(self, name):
@@ -1048,6 +1079,9 @@ class Notype:
         return True
 
     def set_status(self, title, detail, state="ready"):
+        if self.recorder is not None and state != "recording":  # News about the text before this recording.
+            self.detail.set(detail)
+            return
         self.state = state
         self.status.set(title)
         self.detail.set(detail)
@@ -1282,8 +1316,9 @@ class Notype:
                     result = process_text(run.raw, settings, cleanup_key, snapshot, run.preference, spares=spares)
                 self.messages.put(("retry_result", (attempt, replace(run, raw=result.raw, text=result.text,
                                                                      status=result.warning or "Retry completed"))))
-            except Exception:
-                self.messages.put(("error", (attempt, "Retry failed. The saved run is still available.", None)))
+            except Exception as error:
+                reason = f"{error} " if isinstance(error, ProviderError) else ""
+                self.messages.put(("error", (attempt, f"Retry failed. {reason}The saved run is still available.", None)))
         threading.Thread(target=retry, daemon=True).start()
 
     def provider_keys(self, settings):
@@ -1300,27 +1335,43 @@ class Notype:
                 sender.cancel()
         dictation.ahead = dictation.recorder.realtime = dictation.draft = None
         dictation.kept_at = time.monotonic()
+        if self.waiting is not dictation:
+            dictation.older = self.waiting
+            if dictation.older:
+                dictation.older.older = None  # Two are enough.
         self.waiting, self.retry_next = dictation, True
-        self.overlay.hide()
+        self.clear_overlay()
         self.overlay.notice(title, self.paste_hint(action, "Retry from the tray menu"), dictation.snapshot.target, self.settings)
 
+    def recording(self):
+        """True while someone speaks, also in the moment before a shortcut made of modifiers counts as pressed."""
+        return self.recorder is not None or self.armed is not None
+
     def paste_hint(self, action, otherwise):
-        return otherwise if self.settings.paste.casefold() == "disabled" else f"{self.settings.paste} {action}"
+        """What Paste Again does, unless it is off or will belong to a dictation that is newer than this one."""
+        return otherwise if self.settings.paste.casefold() == "disabled" or self.recording() or self.queued else f"{self.settings.paste} {action}"
 
     def retry_waiting(self):
         """Finish the kept recording where it was meant to go, with the providers as they are set up now."""
         dictation = self.waiting
         if dictation is None or self.processing or self.recorder is not None:
             return
+        if dictation.field is not None and (not dictation.field.done() or dictation.field.exception()):
+            # A new check could only look at the field that is active now, and all fields of a browser window look the same from here.
+            if not messagebox.askyesno("Notype", "Notype could not check whether you said this in a password field, so nothing was sent.\n\n"
+                                       "Send this recording to your speech service now? Choose No if it holds a password."):
+                return
+            dictation.field = None
         dictation.settings = replace(dictation.settings, **{name: getattr(self.settings, name) for name in CONNECTION})
         dictation.keys = self.provider_keys(dictation.settings)
-        self.writer_target, self.original_control = dictation.writer_target, dictation.control
         self.overlay.show(dictation.snapshot.target, self.settings, "processing")
         self.begin_processing(dictation)
 
     def begin_processing(self, dictation):
         self.processing = True
         self.current = dictation
+        self.writer_target, self.original_control = dictation.writer_target, dictation.control
+        self.writer = dictation.writer or self.writer
         self.local_test_active = dictation.local_test
         self.finished_at = time.perf_counter()
         threading.Thread(target=self.process, args=(dictation, self.active), daemon=True).start()
@@ -1329,7 +1380,7 @@ class Notype:
         self.set_status("Transcribing", "Processing your recording…", "processing")
 
     def request_start(self, mode, target, manual=False, ask=False):
-        if self.pending_start is not None:
+        if self.pending_start is not None or self.still_writing() or self.out_of_reach(target):
             return
         self.hold_binding = self.shortcuts.get("edit_hold" if manual else "hold")
         self.toggle_binding = self.shortcuts.get("edit_toggle" if manual else "toggle")
@@ -1347,6 +1398,35 @@ class Notype:
         else:
             self.start(mode, target, manual, ask=ask)
 
+    def still_writing(self):
+        """True, with a notice, when a new dictation has to wait. One can follow a plain dictation whose text is on its way."""
+        first = self.current
+        if not self.processing and not self.queued:
+            return False
+        # An edit or Notype's own page changes what the next one was started in, and the original-field mode would then refuse it.
+        if self.processing and first and not self.queued and self.setup_testing is None and not (
+                first.ask or first.local_test or first.writer_target or first.settings.original_field or self.settings.original_field):
+            return False
+        self.overlay.notice("Still writing your last words", "Talk again in a moment", None, self.settings, None, True)
+        return True
+
+    def clear_overlay(self):
+        """Take the notch away, unless another dictation still needs it."""
+        if self.recording():
+            return
+        if self.processing and self.current:
+            self.overlay.show(self.current.snapshot.target, self.settings, "processing")
+        else:
+            self.overlay.hide()
+
+    def out_of_reach(self, target):
+        """True, with a notice, in an app that Windows protects from Notype. Nothing is recorded that could not be typed."""
+        if not runs_elevated(target):
+            return False
+        self.set_status("Ready to dictate", "This app runs as administrator, so Windows does not let Notype type there.")
+        self.overlay.notice(ADMINISTRATOR, "Notype can't type there", target, self.settings, None, True)
+        return True
+
     def cancel_start(self):
         if self.pending_start is not None:
             self.root.after_cancel(self.pending_start)
@@ -1358,7 +1438,7 @@ class Notype:
         armed, self.armed = self.armed, None
         if armed:
             self.microphone.end(armed)
-        self.overlay.hide()
+        self.clear_overlay()
 
     def cancel_modifier_hold(self):
         if self.pending_mode == "hold" and self.hold_binding and not self.hold_binding.key:
@@ -1369,20 +1449,33 @@ class Notype:
         self.cancel("Cancelled by another key", quiet=not self.recorder.heard)
 
     def cancel(self, title="Cancelled", quiet=False):
-        """Stop at once and type nothing. What was recorded or written can still be brought back."""
-        recording = self.recorder is not None
+        """Stop the newest dictation at once and type nothing. What was recorded or written can still be brought back."""
+        if self.pending_start is not None:
+            self.cancel_start()
+            return
+        recording = self.recorder is not None or self.queued is not None
         if not recording and not self.processing:
             return
-        dictation = self.stop_recording() if recording else self.current
-        self.processing = self.local_test_active = False
-        self.writer_target = self.original_control = None
+        if self.recorder is not None:
+            dictation = self.stop_recording()
+        elif self.queued:
+            dictation, self.queued = self.queued, None
+        else:
+            dictation = self.current
+        earlier = recording and self.processing  # Its text is still on its way, and nobody cancelled that.
+        if not earlier:
+            self.processing = self.local_test_active = False
+            self.writer_target = self.original_control = None
         if self.setup_testing is not None:
             self.setup_testing.set("Cancelled. You can try again.")
         if recording:
             threading.Thread(target=dictation.recorder.stop, daemon=True).start()
-        self.set_status("Ready to dictate", title + ". Nothing was typed.")
+        if earlier:
+            self.set_status("Transcribing", title + ". Your earlier words are still on their way.", "processing")
+        else:
+            self.set_status("Ready to dictate", title + ". Nothing was typed.")
         if quiet or not dictation or dictation.delivered or not dictation.recorder.chunks:
-            self.overlay.hide()
+            self.clear_overlay()
             for sender in (dictation.ahead, dictation.recorder.realtime, dictation.draft) if dictation else ():
                 if sender:
                     sender.cancel()
@@ -1394,6 +1487,8 @@ class Notype:
         self.keep(dictation, title, "brings it back")
 
     def landed(self, message=""):
+        if self.recording():
+            return  # The notch shows the next recording, which would also hear the sound.
         self.overlay.finish(True, message)
         if self.settings.alert_sounds:
             alert(self.settings.alert_volume, "landed")
@@ -1471,77 +1566,113 @@ class Notype:
             self.show()
             self.tabs.select(self.providers_page)
             return
-        self.writer_target = None
-        if not local_test and target is None and self.writer_focused():
-            self.snapshot = self.writer_snapshot(settings)
-        else:
-            self.snapshot = capture(target, retain_control=settings.original_field)
-        self.original_control = self.snapshot.control
-        app, title = window_metadata(target)
-        self.snapshot = replace(self.snapshot, control=None, title=title, place=place(app, title, settings.app_groups))
-        if self.snapshot.password:
-            self.set_status("Protected field", "Dictation is disabled in password fields.")
-            return
-        try:
+        try:  # The user is speaking already, so nothing that can wait for another program comes before this.
             self.recorder = self.armed or self.microphone.start(settings.microphone, settings.max_minutes)
             self.armed = None
         except (sd.PortAudioError, ValueError, OSError):
-            self.writer_target = None
-            self.original_control = None
             self.set_status("Microphone unavailable", "Check the selected microphone and Windows microphone access.")
             return
         self.mode = mode
-        context_task = None
-        if not self.writer_target and (settings.context or settings.vision_context or settings.edit_mode or settings.original_field):
-            context_task = ContextTask(self.snapshot, settings, cleanup_key)
-        # Groq has no realtime transcription socket, so connecting would only fail.
-        realtime = settings.realtime_streaming and urlsplit(settings.transcription_url).hostname != "api.groq.com"
-        self.ahead = draft = None
+        app, title = window_metadata(target)
         preference = settings.hold_cleanup if mode == "hold" else settings.toggle_cleanup
-        if realtime and (self.snapshot.identity or self.writer_target or not target):
-            session = RealtimeSession(settings.transcription_url, speech_key, settings.realtime_model,
-                                      settings.transcription_language, self.recorder.rate,
-                                      lambda text: self.messages.put(("partial", text)))
-            self.microphone.attach_realtime(self.recorder, session)
-        else:
-            def transcribe_ahead(audio, previous):
-                if context_task is not None and context_task.resolve().password:
-                    raise ProviderError("The original field is protected.")
-                return speech_to_text(audio, settings, speech_key, previous, backup_key, spares)
-            initial = self.snapshot
-            def destination():
-                found = context_task.resolve() if context_task else initial
-                return replace(found, title=initial.title, place=initial.place,
-                               terminal=window_metadata(initial.target)[0].lower() in TERMINALS)
-            if not ask and not self.writer_target:
-                draft = Draft(settings, cleanup_key, preference, spares, destination, running_apps)
-            recorder = self.recorder
-
-            def heard(text):
-                self.heard(recorder, text)
-                if draft:
-                    draft.add(text)
-            self.ahead = AheadTranscriber(recorder, transcribe_ahead, heard)
-        if live := self.live_words(settings, spares, self.recorder, context_task):
-            self.microphone.attach_realtime(self.recorder, live, "live")
-        for url in {settings.transcription_url, settings.cleanup_url}:
-            threading.Thread(target=CONNECTIONS.warm, args=(url,), daemon=True).start()
+        self.session = dictation = Dictation(self.recorder, settings, keys,
+                                             Snapshot(target, title=title, place=place(app, title, settings.app_groups)),
+                                             preference, ask=ask, local_test=local_test)
         if not self.desk.taker and not settings.mute_audio:
             self.media_volume.begin()
         if settings.mute_audio and not self.desk.taker:  # The notes need to hear the call.
             self.audio_mute.begin()
         elif settings.alert_sounds:
             alert(settings.alert_volume)
-        self.session = Dictation(self.recorder, settings, keys, self.snapshot,
-                                 preference, context_task, self.ahead, draft, ask, local_test, self.writer_target, self.original_control)
-        self.snapshot = Snapshot()
         self.set_status("Recording", "Speak naturally. Click Stop recording when finished." if local_test else
                         "Say what you need, then press the Ask Notype shortcut again." if ask else
                         "Release the hold shortcut or press toggle to finish.", "recording")
+        if not local_test and target is None and self.writer_focused():
+            dictation.snapshot = replace(self.writer_snapshot(settings), title=title, place=dictation.snapshot.place)
+            dictation.writer, dictation.writer_target, self.writer_target = self.writer, self.writer_target, None
+            self.start_senders(dictation)
+        else:
+            self.check_field(dictation)
+
+    def check_field(self, dictation):
+        """Ask whether this is a password field, on another thread. Nothing that was said is sent before the answer."""
+        target = dictation.snapshot.target
+
+        def look():
+            found = capture(target, retain_control=dictation.settings.original_field)
+            if target and not (found.password or found.confirmed) and focused_target() != target:
+                raise LookupError("The focus moved before the field was checked.")
+            return found
+        dictation.field = field = ask(look)
+        field.add_done_callback(lambda _: self.messages.put(("field", (dictation, field))))
+
+    def field_checked(self, dictation, field):
+        if field.exception():
+            return  # Nothing is sent. The user hears about it when the recording ends.
+        if field.result().password:
+            self.protect(dictation)
+        elif self.session is dictation and dictation.field is field:
+            dictation.check()
+            self.start_senders(dictation)
+
+    def protect(self, dictation):
+        """Forget what was recorded in a password field."""
+        if self.waiting is dictation:
+            self.waiting, self.retry_next = dictation.older, False
+        if self.session is dictation:
+            self.stop_recording()
+            self.microphone.end(dictation.recorder)
+            self.clear_overlay()
+            self.set_status("Protected field", "Dictation is disabled in password fields.")
+            self.overlay.notice("This is a password field", "Dictation is off here", dictation.snapshot.target, self.settings)
+        dictation.recorder.chunks.clear()
+
+    @staticmethod
+    def context_for(dictation):
+        """Start collecting what the dictation is about, when the settings ask for it."""
+        settings = dictation.settings
+        if settings.context or settings.vision_context or settings.edit_mode or settings.original_field:
+            dictation.context_task = ContextTask(dictation.snapshot, settings, dictation.keys[1])
+
+    def start_senders(self, dictation):
+        """Start everything that works while the user speaks. The field is known not to hold a password."""
+        settings, recorder, initial = dictation.settings, dictation.recorder, dictation.snapshot
+        speech_key, cleanup_key, backup_key, spares = dictation.keys
+        if not dictation.writer_target:
+            self.context_for(dictation)
+        context_task = dictation.context_task
+        # Groq has no realtime transcription socket, so connecting would only fail.
+        realtime = settings.realtime_streaming and urlsplit(settings.transcription_url).hostname != "api.groq.com"
+        draft = None
+        if realtime and (initial.identity or dictation.writer_target or not initial.target):
+            session = RealtimeSession(settings.transcription_url, speech_key, settings.realtime_model,
+                                      settings.transcription_language, recorder.rate,
+                                      lambda text: self.messages.put(("partial", text)))
+            self.microphone.attach_realtime(recorder, session)
+        else:
+            def transcribe_ahead(audio, previous):
+                if context_task is not None and context_task.resolve().password:
+                    raise ProviderError("The original field is protected.")
+                return speech_to_text(audio, settings, speech_key, previous, backup_key, spares)
+
+            def destination():
+                found = context_task.resolve() if context_task else initial
+                return replace(found, title=initial.title, place=initial.place,
+                               terminal=window_metadata(initial.target)[0].lower() in TERMINALS)
+            if not dictation.ask and not dictation.writer_target:
+                draft = Draft(settings, cleanup_key, dictation.preference, spares, destination, running_apps)
+
+            def heard(text):
+                self.heard(recorder, text)
+                if draft:
+                    draft.add(text)
+            dictation.ahead, dictation.draft = AheadTranscriber(recorder, transcribe_ahead, heard), draft
+        if live := self.live_words(settings, spares, recorder, context_task):
+            self.microphone.attach_realtime(recorder, live, "live")
+        for url in {settings.transcription_url, settings.cleanup_url}:
+            threading.Thread(target=CONNECTIONS.warm, args=(url,), daemon=True).start()
 
     def hold(self, target, manual=False):
-        if self.processing:
-            return
         if self.release_timer is not None:
             self.root.after_cancel(self.release_timer)
             self.release_timer = None
@@ -1553,8 +1684,6 @@ class Notype:
             self.finish()
 
     def toggle(self, target, manual=False):
-        if self.processing:
-            return
         if self.pending_start is not None:
             self.cancel_start()
             return
@@ -1570,8 +1699,6 @@ class Notype:
             self.finish()
 
     def ask(self, target):
-        if self.processing:
-            return
         if self.pending_start is not None:
             self.cancel_start()
         elif self.recorder is None:
@@ -1599,7 +1726,12 @@ class Notype:
         if dictation.settings.alert_sounds:
             alert(dictation.settings.alert_volume, "up")
         self.overlay.process()
-        self.begin_processing(dictation)
+        if self.processing:  # The text before this one is not where it belongs yet.
+            self.microphone.end(dictation.recorder)
+            dictation.follows, self.queued = True, dictation
+            self.set_status("Transcribing", "This comes after your earlier words.", "processing")
+        else:
+            self.begin_processing(dictation)
 
     def process(self, dictation, attempt):
         recorder, settings, snapshot = dictation.recorder, dictation.settings, dictation.snapshot
@@ -1608,6 +1740,11 @@ class Notype:
         audio = None
         try:
             audio = recorder.stop()
+            if dictation.field is not None:
+                dictation.check(FIELD_SECONDS)
+                snapshot = dictation.snapshot
+                if not snapshot.password:
+                    self.context_for(dictation)
             if dictation.context_task is not None:
                 snapshot = replace(dictation.context_task.resolve(), title=snapshot.title, place=snapshot.place)
                 dictation.snapshot, dictation.context_task = snapshot, None
@@ -1627,9 +1764,8 @@ class Notype:
                 return  # Cancelled: send nothing more.
             if dictation.ask:
                 raw, action = process_request(audio, settings, speech_key, cleanup_key, snapshot, realtime_text, backup_key, spares)
-                self.messages.put(("run", (attempt, Run.create(settings, snapshot, preference, raw=raw, text=action.text if action else "",
-                                                               status="Asked Notype", audio=audio))))
-                self.messages.put(("action", (attempt, action, snapshot)))
+                self.messages.put(("action", (attempt, action, snapshot), Run.create(
+                    settings, snapshot, preference, raw=raw, text=action.text if action else "", status="Asked Notype", audio=audio)))
                 self.remember(settings, raw, "", audio, recorder)
                 return
             result = process_audio(audio, settings, speech_key, cleanup_key, snapshot, preference,
@@ -1644,16 +1780,17 @@ class Notype:
                 recorder.realtime.cancel()
                 recorder.realtime = None
             message = str(error) if isinstance(error, ProviderError) else "Could not finish recording."
-            self.messages.put(("run", (attempt, Run.create(settings, snapshot, preference, raw=getattr(error, "raw", ""),
-                                                           status=message, audio=audio))))
+            if snapshot.password:
+                recorder.chunks.clear()
             kept = dictation if audio and len(audio) > 44 and not snapshot.password else None
-            self.messages.put(("error", (attempt, message, kept)))
+            self.messages.put(("error", (attempt, message, kept, error), Run.create(
+                settings, snapshot, preference, raw=getattr(error, "raw", ""), status=message,
+                audio=None if snapshot.password or dictation.field else audio)))
             return
         if attempt != self.active:
             return
-        self.messages.put(("run", (attempt, Run.create(settings, snapshot, preference, raw=result.raw, text=result.text,
-                                                       status=result.warning or "Completed", audio=audio))))
-        self.messages.put(("result", (attempt, result)))
+        self.messages.put(("result", (attempt, result), Run.create(settings, snapshot, preference, raw=result.raw, text=result.text,
+                                                                   status=result.warning or "Completed", audio=audio)))
         self.remember(settings, result.raw, "" if result.edit else result.text, audio, recorder)
 
     def remember(self, settings, raw, text, audio, recorder):
@@ -1665,27 +1802,31 @@ class Notype:
                 pass
             self.messages.put(("profile", None))
 
-    def failed(self, message, dictation):
+    def failed(self, message, dictation, error=None):
         self.processing = False
         if self.setup_testing is not None:
             self.setup_testing.set(message)
         self.local_test_active = False
         self.writer_target = self.original_control = None
         if dictation is None:
-            self.overlay.finish(False, "Didn't work")
+            if not self.recording():
+                self.overlay.finish(False, "Didn't work")
             self.set_status("Dictation failed", message)
             return
-        self.keep(dictation, "Didn't work, but your words are safe", "tries again")
-        self.set_status("Dictation failed", f"{message} Your recording is kept for 10 minutes. Paste Again retries it.")
+        brief = getattr(error, "brief", "") or "Didn't work"
+        self.keep(dictation, brief + (". Turn off any VPN" if getattr(error, "blocked", "") else ", but your words are safe"), "tries again")
+        self.set_status("Dictation failed", f"{message} Your recording is kept for 10 minutes. {self.paste_hint('retries it', 'Retry it from the tray menu')}.")
 
     def recovered(self):
         """Paste Again now belongs to the newest text. An older recording can still be retried from the tray."""
-        self.retry_next = False
+        # A recording cancelled while this text was being written is newer.
+        newer = self.waiting and self.waiting is not self.current and self.waiting.recorder.started > self.current.recorder.started
+        self.retry_next = bool(self.retry_next and newer)
         self.current.delivered = True
         if problem := self.current.recorder.problem():
             self.overlay.notice(*problem, self.current.snapshot.target, self.settings)
         if self.waiting is self.current:
-            self.waiting = None
+            self.waiting = self.current.older
 
     def act(self, action, snapshot):
         """Show what a spoken request led to. Nothing reaches another app without the user's approval."""
@@ -1713,11 +1854,14 @@ class Notype:
         shortcut = "" if self.settings.paste.casefold() == "disabled" else self.settings.paste
 
         def insert(text):
+            if self.processing or self.queued or self.recording() or self.pending_start is not None:
+                self.root.after(100, insert, text)  # The dictation that is going on comes first.
+                return
             self.processing, self.last_text = True, text
             self.writer_target = writer_target
             if snapshot.target:
                 activate_window(snapshot.target[0])
-            self.root.after(120, self.insert, Result(text, text, Snapshot(snapshot.target)), 25, self.active)
+            self.root.after(120, self.insert, Result(text, text, Snapshot(snapshot.target)), KEY_TRIES, self.active)
         self.preview = Preview(self.root, action.text, shortcut, self.beside_overlay, insert)
         self.set_status("Draft ready", "Check it, then insert it. Nothing has been sent.")
 
@@ -1737,47 +1881,104 @@ class Notype:
         self.preview = None
         return text
 
-    def insert(self, result, attempts=25, attempt=None):
+    def keys_up(self):
+        """True once the shortcut keys are released, also those of a recording that is going on."""
+        held = self.recorder is not None and self.mode == "hold" and self.hold_binding and self.hold_binding.pressed()
+        return modifiers_released() and not held
+
+    def insert(self, result, attempts=KEY_TRIES, attempt=None, place=None):
         attempt = attempt or self.active
+        talking = self.recorder is not None or self.pending_start is not None
+        waiting = not self.keys_up() and (attempts or talking)
+        if result.route and talking:
+            waiting = True  # Opening that app now would take the user out of the field they are speaking into.
+        if self.current and self.current.follows and time.monotonic() - self.sent_at < PASTE_SECONDS:
+            waiting = True  # The app may still be reading the text before this one from the clipboard.
+        if place and (waiting or attempt != self.active):
+            place.dropped = True
         if attempt is None or attempt != self.active:
             return  # Cancelled while waiting for the shortcut keys to be released.
-        if not modifiers_released() and attempts:
-            self.root.after(40, self.insert, result, attempts - 1, attempt)
+        if waiting:
+            self.root.after(40, self.insert, result, attempts - (not talking and attempts > 0), attempt)
             return
         try:
-            self.place_text(result)
+            if place is None:
+                place = self.find_place(result)
+                wait([place], GLANCE)
+                if not self.keys_up() and attempts:  # Pressed again while the app was answering.
+                    self.root.after(40, self.insert, result, attempts, attempt, place)
+                    return
+            waited = time.monotonic() - place.asked
+            if not place.done() and waited < PLACE_SECONDS and not (waited >= LIMIT and self.unmoved(result)):
+                self.root.after(15, self.insert, result, attempts, attempt, place)
+                return
+            self.place_text(result, place)
         except Exception:
             self.processing = False  # The text is still available through Paste Again.
             raise
 
-    def place_text(self, result):
-        text, warning = result.text, result.warning
-        moved = False
-        snapshot, edit, original_field = result.snapshot, result.edit, result.original_field
-        previous = None
+    def find_place(self, result):
+        """Ask other programs where the text may go, without waiting. Answers whether the user moved on, the target, and the window to
+        return to."""
+        snapshot, edit, original_field, control = result.snapshot, result.edit, result.original_field, self.original_control
+        following = self.queued.snapshot.target if self.queued else None
+
+        def look():
+            if result.route:
+                return (False, activate_app(result.route.app) and insertion_target(Snapshot(), False, False),
+                        following[0] if following else None)  # The next text belongs in the window it was spoken in.
+            # Text belongs where it was spoken. Edits and the original-field mode have stricter checks of their own.
+            if not edit and not original_field and strayed(snapshot):
+                return True, None, None
+            target = insertion_target(snapshot, edit, original_field)
+            if not target and original_field and (not snapshot.native or result.submit):
+                return False, *reactivate_original(snapshot, control, edit)
+            return False, target, None
+        if self.writer_target and not result.route or result.route and result.route.google:
+            place = Future()  # No other program is involved.
+            place.set_result((False, None, None))
+        else:
+            place = ask(look)
+        place.asked = time.monotonic()
+        return place
+
+    @staticmethod
+    def unmoved(result):
+        """True when text may go where it was spoken although the program is too slow to confirm it: nothing there has changed.
+        Only Windows' own text fields can tell, because all fields of a web page share one window."""
+        snapshot, target = result.snapshot, focused_target()
+        return bool(snapshot.confirmed and snapshot.native and target and target == snapshot.target and window_metadata(target)[1] == snapshot.title
+                    and not (result.edit or result.original_field or result.route))
+
+    def place_text(self, result, place):
+        text, warning, submit = result.text, result.warning, result.submit
+        snapshot, edit, original_field = result.snapshot, result.edit, result.original_field and not result.route
+        silent = not place.done() or isinstance(place.exception(), TimeoutError)
+        if silent:  # Enter could land in a field that only looks the same, so it is never pressed on trust.
+            place.dropped, submit = True, False
+            moved, target, previous = False, snapshot.target if self.unmoved(result) else None, None
+            if result.submit:
+                warning += "Enter was not sent because the active field could not be confirmed. "
+        else:
+            moved, target, previous = place.result()
         if result.route:
             self.writer_target = None
             self.original_control = None
             if result.route.google:
                 sent = webbrowser.open("https://www.google.com/search?q=" + quote_plus(text))
                 self.set_status("Search ready", "Opened Google search." if sent else "Copy the query to your browser.")
-                self.overlay.finish(sent, "Not opened")
+                if not self.recording():
+                    self.overlay.finish(sent, "Not opened")
                 self.processing = False
                 return
-            target = activate_app(result.route.app)
-            target = insertion_target(Snapshot(), False, False) if target else None
-            original_field = False
-        else:
-            # Text belongs where it was spoken. Edits and the original-field mode have stricter checks of their own.
-            moved = not self.writer_target and not edit and not original_field and strayed(snapshot)
-            target = None if self.writer_target or moved else insertion_target(snapshot, edit, original_field)
-            if not target and original_field and (not snapshot.native or result.submit):
-                target, previous = reactivate_original(snapshot, self.original_control, edit)
         self.original_control = None
+        elevated = bool(target and runs_elevated(target))  # Windows drops what is typed there, and reports success.
+        submit = submit and not elevated
         if not text and result.submit and not self.writer_target:
-            sent = press_enter(target)
+            sent = submit and press_enter(target)
             self.set_status("Ready to dictate", "Enter sent." if sent else "Could not confirm the target for Enter.")
-            self.overlay.finish(sent, "Enter not sent")
+            if not self.recording():
+                self.overlay.finish(sent, "Enter not sent")
             self.processing = False
             if previous:
                 self.root.after(150, restore_window, previous, target)
@@ -1785,7 +1986,9 @@ class Notype:
         if self.writer_target:
             sent = self.write_to_desk(text + ("\n" if result.submit else ""), result.pieces)
             self.writer_target = None
-        elif snapshot.native and (original_field or (edit and target == snapshot.target)):
+        elif elevated:
+            sent = False
+        elif snapshot.native and not silent and (original_field or (edit and target == snapshot.target)):
             sent = replace_native(snapshot.target, snapshot.native, text)
             if sent and self.settings.clipboard_history:
                 self.clipboard.record(text, self.settings.preserve_clipboard)
@@ -1805,10 +2008,10 @@ class Notype:
             pastes = program not in TERMINALS or program in PASTING_TERMINALS and len(text) < TERMINAL_PASTE
             sent = (self.settings.insertion_method == "Automatic" and bool(target) and pastes
                     and self.clipboard.paste(text, target) or type_text(text, target))
-        if sent and result.submit and target:
+        if sent and submit and target:
             if not press_enter(target):
                 warning += "Enter was not sent because the active field could not be confirmed. "
-        elif sent and result.submit and original_field and not target:
+        elif sent and submit and original_field and not target:
             warning += "Enter was not sent because the original window could not be activated. "
         if previous:
             self.root.after(200, restore_window, previous, target)
@@ -1827,17 +2030,26 @@ class Notype:
             except OSError:
                 pass
         self.finished_at = None
-        if sent and self.settings.learn_corrections and target and not edit and not result.route:
+        if sent and self.settings.learn_corrections and target and not edit and not result.route and not (self.recorder or self.queued):
             self.watch_corrections(target, text)
         if sent:
+            self.sent_at = time.monotonic()
             self.landed("Stronger prompt" if result.stronger else "")  # The tick belongs to the moment the text appears.
+        elevated = not sent and (elevated or bool(runs_elevated(focused_target())))
         self.set_status("Dictation ready", warning + (f"Text sent to the active field{elapsed}." if sent else
+                        "This app runs as administrator, so Windows does not let Notype type there. Use Copy latest transcript in the "
+                        "tray menu and paste it yourself, or Paste Again in another app." if elevated else
                         "You moved to another window, so nothing was typed there. Use Paste Again to insert it." if moved else
+                        "The app did not respond, so nothing was typed there. Use Paste Again once it does." if silent else
                         "Insertion could not be confirmed. Use Paste Again or copy the transcript."))
         if not sent:
-            self.overlay.hide()
-            self.overlay.notice("You switched windows" if moved else "Not inserted",
-                                self.paste_hint("inserts it here", "Copy it from Notype"), focused_target(), self.settings)
+            self.retry_next = False  # Paste Again belongs to this text now.
+            if not self.recording():
+                self.overlay.hide()
+            self.overlay.notice(ADMINISTRATOR if elevated else "You switched windows" if moved else
+                                "The app isn't responding" if silent else "Not inserted",
+                                "Copy it from the tray menu" if elevated else self.paste_hint("inserts it here", "Copy it from Notype"),
+                                focused_target(), self.settings)
         self.processing = False
 
     def paste_again(self):
@@ -1855,15 +2067,24 @@ class Notype:
             self.writer_target = self.writer_state()
         self.insert(Result(self.last_text, self.last_text, Snapshot(), spoken=self.last_spoken))
 
-    def rewrite(self, index, target):
+    def rewrite(self, index, target, found=None, until=0):
         """Apply a saved rewrite to the selected text, through the same path and checks as Edit Mode."""
-        if self.processing or self.recorder is not None or index >= len(self.settings.rewrites):
+        if self.processing or self.recorder is not None or index >= len(self.settings.rewrites) or self.out_of_reach(target):
             return
         item = self.settings.rewrites[index]
         settings = replace(self.settings, edit_mode=True, edit_style="Automatic", original_field=False, context=False,
                            vision_context=False, language="", roman_script=False)
         self.writer_target = self.original_control = None
-        snapshot = capture(target, edit=True)
+        if found is None:
+            found, until = ask(capture, target, edit=True), time.monotonic() + PLACE_SECONDS
+            wait([found], GLANCE)
+        if not found.done() and time.monotonic() < until:
+            self.root.after(15, self.rewrite, index, target, found, until)
+            return
+        if not found.done() or found.exception():
+            self.overlay.notice(item["name"], "The app isn't responding", target, settings)
+            return
+        snapshot = found.result()
         app, _title = window_metadata(target)
         if not snapshot.selected or snapshot.password or app.lower() in TERMINALS:
             self.overlay.notice(item["name"], "Select some text first", target, settings)
@@ -1882,10 +2103,10 @@ class Notype:
                 self.messages.put(("rewritten", (attempt, replace(result, rewrite=item["name"]), "")))
             except Exception as error:
                 message = str(error) if isinstance(error, ProviderError) else "The rewrite failed."
-                self.messages.put(("rewritten", (attempt, None, message)))
+                self.messages.put(("rewritten", (attempt, None, message, getattr(error, "brief", ""))))
         threading.Thread(target=work, name="Rewrite (process)", daemon=True).start()
 
-    def rewritten(self, result, message):
+    def rewritten(self, result, message, brief=""):
         changed = result and result.text and result.text != result.snapshot.selected
         if changed:
             self.last_text, self.last_spoken = result.text, ""
@@ -1894,7 +2115,7 @@ class Notype:
         self.processing = False
         self.overlay.hide()
         self.set_status("Ready to dictate", message or "The text needed no change.")
-        self.overlay.notice("Your text is unchanged", "Nothing to improve" if result and result.text else "The rewrite didn't work",
+        self.overlay.notice("Your text is unchanged", "Nothing to improve" if result and result.text else brief or "The rewrite didn't work",
                             None, self.settings)
 
     def show_changes(self, name):
@@ -1939,12 +2160,15 @@ class Notype:
 
     def swap(self, target, shown, other):
         # Terminals and code editors show text to Windows that a selection there does not control.
-        if focused_target() != target or window_metadata(target)[0].lower() in (*TERMINALS, *EDITORS):
+        if focused_target() != target or runs_elevated(target) or window_metadata(target)[0].lower() in (*TERMINALS, *EDITORS):
             return False
         if native_field(target):
             field = select_native(target, shown)
             return bool(field and replace_native(target, field, other))
-        if not select_text(target, shown):
+        try:
+            if not within(LIMIT, select_text, target, shown):
+                return False
+        except TimeoutError:
             return False
         if "\n" not in other:
             return type_text(other, target)
@@ -1955,7 +2179,13 @@ class Notype:
         """Learn spellings the user fixes in the text Notype just inserted."""
         def report(found):
             self.messages.put(("corrections", (found, target)))
-        self.watcher = dictionary.CorrectionWatcher(lambda: field_text(target), text, report)
+
+        def read():
+            try:
+                return within(FIELD_SECONDS, field_text, target)
+            except TimeoutError:
+                return None
+        self.watcher = dictionary.CorrectionWatcher(read, text, report)
 
     def learn(self, found, target=None):
         """Names are learned at once; an ordinary word only when the same fix is made twice."""
@@ -2008,7 +2238,8 @@ class Notype:
                 return
             self.writer_target = None
             self.original_control = None
-            self.overlay.finish(False, "No speech")
+            if not self.recording():
+                self.overlay.finish(False, "No speech")
             self.set_status("Ready to dictate", "No speech detected.")
             self.processing = False
             return
@@ -2051,9 +2282,11 @@ class Notype:
             self.show()
         while True:
             try:
-                event, data = self.messages.get_nowait()
+                event, data, *runs = self.messages.get_nowait()
             except queue.Empty:
                 break
+            if runs and data[0] == self.active:
+                self.unsaved = (*self.unsaved, *runs)
             if event == "toggle":
                 self.toggle(data)
             elif event == "hold":
@@ -2078,7 +2311,7 @@ class Notype:
                 self.retry_waiting()
             elif event == "cancel":
                 self.cancel()
-            elif event in ("run", "action", "result", "error", "retry_result", "rewritten") and data[0] != self.active:
+            elif event in ("action", "result", "error", "retry_result", "rewritten") and data[0] != self.active:
                 continue  # Cancelled, so it must not be inserted.
             elif event == "rewritten":
                 self.rewritten(*data[1:])
@@ -2099,12 +2332,7 @@ class Notype:
             elif event == "result":
                 self.recovered()
                 self.result(data[1])
-            elif event == "run":
-                try:
-                    self.runlog.put(data[1])
-                    self.refresh_runs()
-                except (OSError, sqlite3.Error):
-                    self.detail.set("Run history could not be saved locally.")
+
             elif event == "retry_result":
                 data = data[1]
                 try:
@@ -2118,6 +2346,8 @@ class Notype:
                 except (OSError, sqlite3.Error):
                     self.set_status("Retry complete", "Unable to update the saved run.")
                 self.processing = False
+            elif event == "field":
+                self.field_checked(*data)
             elif event == "partial" and self.recorder is not None:
                 self.detail.set(data[-240:])
             elif event == "models":
@@ -2132,7 +2362,7 @@ class Notype:
             elif event == "spare_failed":
                 messagebox.showerror("Notype", data)
             elif event == "models_error":
-                messagebox.showerror("Notype", "Could not validate the provider. Check the API key and URL.")
+                messagebox.showerror("Notype", data)
             elif event == "playback_error":
                 self.stop_playback()
                 messagebox.showerror("Notype", "Could not play the retained recording.")
@@ -2161,8 +2391,16 @@ class Notype:
             elif event == "quit":
                 self.close()
                 return True
+        if self.queued and not self.processing:
+            dictation, self.queued = self.queued, None
+            self.begin_processing(dictation)
+            self.clear_overlay()
+        if self.unsaved and not self.processing and self.recorder is None and self.pending_start is None:
+            self.save_runs()
         if self.waiting and not self.processing and time.monotonic() - self.waiting.kept_at > KEEP_SECONDS:
             self.waiting = None
+        elif self.waiting and self.waiting.older and time.monotonic() - self.waiting.older.kept_at > KEEP_SECONDS:
+            self.waiting.older = None
         self.check_hold()
         if self.recorder is not None and self.recorder.unresponsive():
             self.recorder.stalled = True
@@ -2176,7 +2414,17 @@ class Notype:
         if self.wave.winfo_viewable():
             self.wave.draw(self.state, self.recorder.level if self.recorder is not None else 0)
 
+    def save_runs(self):
+        runs, self.unsaved = self.unsaved, ()
+        for run in runs:
+            try:
+                self.runlog.put(run)
+            except (OSError, sqlite3.Error):
+                self.detail.set("Run history could not be saved locally.")
+        self.refresh_runs()
+
     def close(self):
+        self.save_runs()
         self.stop_playback()
         self.save_about()
         self.desk.close()

@@ -21,9 +21,9 @@ Windows\.venv\Scripts\python.exe -m pip install -r Windows\requirements.txt
 Windows\.venv\Scripts\python.exe Windows\app.py
 ```
 
-The first-run setup walks through provider credentials, microphone access,
-shortcuts, optional context, Edit Mode, vocabulary, startup, overlay and a test
-dictation. Use a [Groq API key](https://console.groq.com/keys) or an OpenAI-compatible
+The first-run setup has five steps: your key, the microphone, a shortcut, a test
+dictation and a summary. Context, Edit Mode, startup and the overlay are in Settings,
+and your vocabulary is on the Words page. Use a [Groq API key](https://console.groq.com/keys) or an OpenAI-compatible
 provider of your choice. The window can be closed to keep Notype running in
 the notification area, reopened from the tray, or quit entirely.
 

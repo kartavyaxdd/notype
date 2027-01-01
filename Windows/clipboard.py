@@ -34,11 +34,21 @@ kernel32.GlobalFree.restype = wt.HANDLE
 HANDLES = (2, 3, 9, 14)  # Bitmap, metafile, palette and enhanced metafile
 LIVE = ("DataObject", "Ole Private Data")  # Pointers into the program that copied, useless once it no longer owns the clipboard
 SAVE_BYTES, SAVE_SECONDS = 64_000_000, .4
-RESTORE_MS = 500  # A busy app needs a moment to read what was pasted.
+RESTORE_MS = 1500  # A busy app needs a moment to read what was pasted.
+BUSY_SECONDS, RETRY_MS, BUSY_TRIES = .3, 25, 12  # Other programs usually let go of the clipboard within milliseconds.
 
 
 def sequence():
     return user32.GetClipboardSequenceNumber()
+
+
+def open_clipboard(owner, deadline):
+    """Open the clipboard, waiting until the deadline for another program to let go of it."""
+    while not user32.OpenClipboard(owner):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(.01)
+    return True
 
 
 def write_data(format_id, data):
@@ -58,10 +68,11 @@ def write_data(format_id, data):
         raise OSError("Could not set clipboard data.")
 
 
-def saved():
-    """Copy everything on the clipboard, as {format: bytes}. None when it is busy, too large, too slow or cannot be copied."""
-    if not user32.OpenClipboard(None):
-        return None
+def saved(deadline=0, owner=None):
+    """Copy everything on the clipboard, as {format: bytes}. None when it is too large, too slow
+    or cannot be copied, False when it is busy."""
+    if not open_clipboard(owner, deadline):
+        return False
     try:
         data, total, deadline, format_id = {}, 0, time.monotonic() + SAVE_SECONDS, 0
         count = user32.CountClipboardFormats()
@@ -94,39 +105,60 @@ class Clipboard:
         self.pending = None
         self.remembered = None, None
         self.timer = None
+        self.tries = 0
         self.error_callback = error_callback
 
     def remember(self):
         """Copy the user's clipboard while the text is still being written, so pasting does not have to wait for it."""
         if self.pending is None:
             number = sequence()
-            self.remembered = number, saved()
+            self.remembered = number, saved(time.monotonic() + BUSY_SECONDS)
 
     def restore(self):
+        """Put the user's clipboard back. While another program keeps it busy, a timer tries again."""
+        self.cancel()
+        if self.put_back():
+            return
+        self.tries += 1
+        if self.tries == BUSY_TRIES and self.error_callback:
+            self.error_callback("Another program is using the clipboard. What you copied comes back when it is free.")
+        self.schedule(RETRY_MS if self.tries < BUSY_TRIES else RESTORE_MS)
+
+    def put_back(self, deadline=0):
+        """False while the user's clipboard still has to be restored. The copy is kept until then."""
+        if self.pending is None:
+            return True
+        original, temporary_sequence = self.pending
+        if sequence() != temporary_sequence:
+            self.pending = None
+            return True  # A new user copy takes precedence.
+        if not open_clipboard(self.owner, deadline):
+            return False
+        try:
+            if sequence() == temporary_sequence:
+                if not user32.EmptyClipboard():
+                    return False
+                for format_id, data in original.items():
+                    write_data(format_id, data)
+                if original:
+                    self.label(False, original)  # Clipboard history already has it.
+            self.pending = None
+            return True
+        except OSError:
+            return False
+        finally:
+            user32.CloseClipboard()
+            if self.pending:
+                self.pending = original, sequence()
+
+    def schedule(self, delay):
+        self.cancel()
+        self.timer = self.root.after(delay, self.restore)
+
+    def cancel(self):
         if self.timer is not None:
             self.root.after_cancel(self.timer)
             self.timer = None
-        if self.pending is None:
-            return
-        original, temporary_sequence = self.pending
-        self.pending = None
-        if sequence() != temporary_sequence:
-            return  # A new user copy takes precedence.
-        try:
-            if not user32.OpenClipboard(self.owner):
-                raise OSError("The clipboard is busy.")
-            try:
-                if sequence() == temporary_sequence:
-                    user32.EmptyClipboard()
-                    for format_id, data in original.items():
-                        write_data(format_id, data)
-                    if original:
-                        self.label(False, original)  # Clipboard history already has it.
-            finally:
-                user32.CloseClipboard()
-        except OSError:
-            if self.error_callback:
-                self.error_callback("The clipboard could not be restored automatically.")
 
     @staticmethod
     def label(history, present=()):
@@ -139,22 +171,29 @@ class Clipboard:
     def stage(self, text, preserve=True, history=False):
         if "\x00" in text:
             return False
-        self.restore()
-        old_sequence = sequence()
-        original = None
-        if preserve:
-            number, original = self.remembered
-            if number != old_sequence:
-                original = saved()
-            if original is None:
+        deadline = time.monotonic() + BUSY_SECONDS
+        while True:
+            old_sequence, original = sequence(), None
+            if self.pending and self.pending[1] == old_sequence:
+                original = self.pending[0]  # The clipboard still holds the previous dictation, not something the user copied.
+            elif preserve:
+                number, original = self.remembered
+                if number != old_sequence or original is False:
+                    original = saved(deadline, self.owner)  # Without an owner, this could open it together with remember.
+                if original is None or original is False:
+                    return False
+            if not open_clipboard(self.owner, deadline):
+                return False
+            if sequence() == old_sequence:
+                break
+            user32.CloseClipboard()  # The user copied something while this waited, so that is what has to come back.
+            if time.monotonic() >= deadline:
                 return False
         self.remembered = None, None
-        if not user32.OpenClipboard(self.owner):
-            return False
         changed = False
         successful = False
         try:
-            if sequence() != old_sequence or not user32.EmptyClipboard():
+            if not user32.EmptyClipboard():
                 return False
             changed = True
             write_data(13, text.encode("utf-16-le") + b"\x00\x00")
@@ -164,8 +203,9 @@ class Clipboard:
             successful = False
         finally:
             user32.CloseClipboard()
-            if changed and preserve:
-                self.pending = (original, sequence())
+            if changed:
+                self.tries = 0
+                self.pending = (original, sequence()) if original is not None and (preserve or not successful) else None
         if not successful:
             self.restore()
             return False
@@ -174,19 +214,22 @@ class Clipboard:
     def paste(self, text, target, preserve=True, history=False):
         if not target or focused_target() != target or not modifiers_released():
             return False
-        if not self.stage(text, preserve, history) or not paste_keys(target):
+        if not self.stage(text, preserve, history):
+            return False
+        if not paste_keys(target):
             self.restore()
             return False
         if preserve:
-            self.timer = self.root.after(RESTORE_MS, self.restore)
+            self.schedule(RESTORE_MS)
         return True
 
     def record(self, text, preserve=True):
         if not self.stage(text, preserve, True):
             return False
         if preserve:
-            self.timer = self.root.after(RESTORE_MS, self.restore)
+            self.schedule(RESTORE_MS)
         return True
 
     def close(self):
-        self.restore()
+        self.cancel()
+        self.put_back(time.monotonic() + BUSY_SECONDS)

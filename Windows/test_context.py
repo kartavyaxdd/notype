@@ -1,9 +1,53 @@
+import queue
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
+import context
 from context import ContextTask, Snapshot, capture, insertion_target, reactivate_original
 from windows_input import NativeField
 from settings import Settings
+
+
+class OtherProgramTests(unittest.TestCase):
+    """Programs that hang may cost a thread each, but never the caller's time, and never without an end."""
+
+    def setUp(self):
+        self.gate = threading.Event()
+        self.addCleanup(self.gate.set)
+
+    def test_waiting_ends_and_late_work_knows_that_nobody_wants_it(self):
+        seen, began = queue.Queue(), time.perf_counter()
+        with self.assertRaises(TimeoutError):
+            context.within(.1, lambda: self.gate.wait(5) and seen.put(context.dropped()))
+        self.assertLess(time.perf_counter() - began, .4)
+        self.gate.set()
+        self.assertTrue(seen.get(timeout=5))
+        self.assertEqual(context.within(5, lambda: context.dropped()), False)
+
+    def test_stuck_threads_never_pile_up(self):
+        with patch.object(context, "WORKING", []):
+            answers = [context.ask(self.gate.wait, 5) for _ in range(context.THREADS + 3)]
+            self.assertEqual(len(context.WORKING), context.THREADS)
+            self.assertEqual([type(answer.exception()) for answer in answers[context.THREADS:]], [TimeoutError] * 3)
+            self.gate.set()
+            for answer in answers[:context.THREADS]:
+                answer.result(5)
+            for thread in context.WORKING:
+                thread.join(5)
+            self.assertEqual(context.ask(int).result(5), 0)
+
+    @patch("context.activate_window")
+    @patch("context.native_field")
+    def test_a_late_answer_never_takes_the_focus(self, field, activate):
+        original = NativeField(2, 10, (0, 1), "synthetic")
+        field.side_effect = lambda _target: self.gate.wait(5) and (original, "Synthetic")
+        answer = context.ask(reactivate_original, Snapshot((1, 2), native=original), None)
+        answer.dropped = True
+        self.gate.set()
+        self.assertEqual(answer.result(5), (None, None))
+        activate.assert_not_called()
 
 
 class ContextTests(unittest.TestCase):

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, field, replace
 import base64
-from concurrent.futures import Future
+from concurrent.futures import Future, wait
 import hashlib
 import io
 import threading
@@ -16,6 +16,44 @@ from windows_input import (NativeField, activate_window, continues, focused_targ
 
 
 FIELD_LIMIT = 20_000
+LIMIT = .4  # How long the app may wait for another program.
+THREADS = 6  # Programs that hang keep their threads, so there are never more than this.
+WORKING, LOCAL = [], threading.local()
+
+
+def ask(work, *arguments, **options):
+    """Run work that waits for another program on a thread of its own, and return a Future with a 'dropped' flag."""
+    answer = Future()
+    answer.dropped = False
+    WORKING[:] = [thread for thread in WORKING if thread.is_alive()]
+    if len(WORKING) >= THREADS:
+        answer.set_exception(TimeoutError("Other programs are not responding."))
+        return answer
+
+    def run():
+        LOCAL.answer = answer
+        try:
+            answer.set_result(work(*arguments, **options))
+        except BaseException as error:
+            answer.set_exception(error)
+    thread = threading.Thread(target=run, name="Other programs", daemon=True)
+    WORKING.append(thread)
+    thread.start()
+    return answer
+
+
+def within(seconds, work, *arguments, **options):
+    """The result of work, or a TimeoutError. Work that comes too late must not touch another program any more."""
+    answer = ask(work, *arguments, **options)
+    if not wait([answer], seconds).done:
+        answer.dropped = True
+        raise TimeoutError("The program did not respond in time.")
+    return answer.result()
+
+
+def dropped():
+    """True on a thread whose answer nobody waits for any more."""
+    return getattr(getattr(LOCAL, "answer", None), "dropped", False)
 
 
 @dataclass(frozen=True)
@@ -34,6 +72,7 @@ class Snapshot:
     summary: object = field(default=None, compare=False, repr=False)  # A Future, while a screenshot is summarized.
     files: list = field(default_factory=list, compare=False, repr=False)  # File names on screen, filled in while the user speaks.
     control: object = field(default=None, compare=False, repr=False)
+    confirmed: bool = field(default=False, compare=False)  # Windows said that this is not a password field.
 
 
 def control_fingerprint(pattern, selected_range, uia):
@@ -115,7 +154,7 @@ def capture(target, context=False, edit=False, original=False, retain_control=Fa
             if focused_target() != target:
                 return Snapshot(target)
             return Snapshot(target, identity, selected, nearby, fingerprint=fingerprint,
-                            native=native[0] if native else None, control=control if retain_control else None)
+                            native=native[0] if native else None, control=control if retain_control else None, confirmed=True)
     except Exception:
         # Some apps expose no UI Automation provider or become unavailable.
         return Snapshot(target, selected=selected_native, native=native[0] if native else None)
@@ -181,7 +220,7 @@ def select_text(target, text):
             following = found.Clone()
             following.MoveEndpointByRange(start, found, end, waitTime=0)
             following.MoveEndpointByUnit(end, character, 1, waitTime=0)
-            if continues(text, following.GetText(1)):
+            if continues(text, following.GetText(1)) or dropped():
                 return False
             found.Select(waitTime=0)
             chosen = pattern.GetSelection()
@@ -242,13 +281,13 @@ def reactivate_original(snapshot, control, edit=False):
             unchanged = bool(ranges and control_fingerprint(pattern, ranges[0], uia) == snapshot.fingerprint)
         except Exception:
             return None, None
-    if not unchanged:
+    if not unchanged or dropped():
         return None, None
     previous = user32.GetForegroundWindow()
     if not activate_window(snapshot.target[0]):
         return None, None
     try:
-        if control is not None and focused_target() != snapshot.target:
+        if control is not None and focused_target() != snapshot.target and not dropped():
             control.SetFocus()
         target = insertion_target(snapshot, edit, True)
         if target:
@@ -315,19 +354,22 @@ class ContextTask:
     def collect(self):
         try:
             settings = self.settings
-            result = capture(self.initial.target, settings.context, settings.edit_mode, settings.original_field)
+            result = within(2, capture, self.initial.target, settings.context, settings.edit_mode, settings.original_field)
             if result.target != self.initial.target or (self.initial.identity and result.identity != self.initial.identity):
                 return
+            self.value = result
             if settings.vision_context and (settings.cleanup_url, settings.context_model) not in TEXT_ONLY_MODELS:
-                image = capture_image(result, settings.context_dimension, settings.desktop_fallback)
+                image = within(2, capture_image, result, settings.context_dimension, settings.desktop_fallback)
                 if image:
                     # Summarize while the user is still speaking.
                     self.summary = Future()
                     result = replace(result, image=image, summary=self.summary)
             if settings.context and not result.password and window_metadata(result.target)[0].lower() in EDITORS:
                 result = replace(result, files=self.files)
-                threading.Thread(target=visible_files, args=(result.target, self.files), daemon=True).start()
+                ask(visible_files, result.target, self.files)
             self.value = result
+        except TimeoutError:
+            return  # The program does not respond. Context is a help, never a requirement.
         finally:
             self.done.set()
         if self.summary:

@@ -22,18 +22,48 @@ BASE_URL = "https://api.groq.com/openai/v1"
 TRANSCRIPTION_MODEL = "whisper-large-v3"
 CLEANUP_MODEL = "openai/gpt-oss-20b"
 USER_AGENT = "Notype-Windows/1.0"
+NAMES = {"api.groq.com": "Groq", "api.cloudflare.com": "Cloudflare", "generativelanguage.googleapis.com": "Google"}
+BLOCK_SECONDS = 10  # A refused network is asked again soon, because switching a VPN off cures it at once.
+# Cloudflare's own refusals, sent before the provider sees the request: a banned address, country or client.
+EDGE_BLOCK = re.compile(r"\berror code: (?:1006|1007|1008|1009|1010|1020)\b", re.I)
 
 
 class ProviderError(Exception):
-    def __init__(self, message, status=None, retry_after=60):
+    def __init__(self, message, status=None, retry_after=60, blocked=""):
         super().__init__(message)
         self.status = status  # 0 when the provider could not be reached or did not answer in time.
         self.retry_after = retry_after
+        self.blocked = blocked  # The name of the service, when it refuses this network whatever the key is.
 
     @property
     def unavailable(self):
-        """The service is down or busy, as opposed to refusing the key or the request."""
-        return self.status is not None and (self.status in (0, 408, 429) or self.status >= 500)
+        """The service is down, busy or out of reach from this network, as opposed to refusing the key or the request."""
+        return bool(self.blocked) or self.status is not None and (self.status in (0, 408, 429) or self.status >= 500)
+
+    @property
+    def brief(self):
+        """The reason in a few words, or nothing when there is no more to say than the message does."""
+        if self.blocked:
+            return f"{self.blocked} blocks this network"
+        if self.status is not None and self.status >= 500:
+            return "The service is down"
+        return {0: "No answer from the service", 401: "API key rejected", 403: "Access refused", 408: "No answer from the service",
+                429: "Service limit reached"}.get(self.status, "")
+
+
+def network_block(base_url):
+    name = NAMES.get(urlsplit(base_url).hostname, "The provider")
+    return ProviderError(f"{name} is blocking this network, often because of a VPN. Turn the VPN off or exclude Notype from it.",
+                         403, BLOCK_SECONDS, name)
+
+
+def refuses_network(payload, raw):
+    """True when the network is refused, not the key or the model. payload is None when the answer was not JSON."""
+    if payload is None:
+        return bool(EDGE_BLOCK.search(raw))
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return (isinstance(error, dict) and not error.get("code")
+            and str(error.get("message")).strip().casefold() == "access denied. please check your network settings.")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -99,6 +129,13 @@ class Connections:
     def keep(self, url, connection):
         with self.lock:
             self.idle.setdefault(url[:2], []).append((connection, time.monotonic()))
+
+    def drop(self, url):
+        """Close what is idle, so the next request takes the network as it is by then."""
+        with self.lock:
+            waiting = self.idle.pop(url[:2], [])
+        for connection, _since in waiting:
+            connection.close()
 
     def warm(self, base_url):
         """Connect before the first request is ready. Failures surface on the request itself."""
@@ -173,19 +210,21 @@ def request_json(path, key, body, content_type, base_url=BASE_URL, timeout=60):
         # Inspect only a bounded error response and report a fixed diagnostic.
         # Provider error messages can contain user data, credentials, or prompts.
         raw_error = content[:8192].decode("utf-8", "replace")
+        payload = None
         try:
             payload = json.loads(raw_error)
             code = payload.get("error", {}).get("code", "")
         except (ValueError, AttributeError):
             code = ""
+        if status == 403 and refuses_network(payload, raw_error):
+            CONNECTIONS.drop(urlsplit(validate_url(base_url)))
+            raise network_block(base_url)
         stage = {"/audio/transcriptions": "Speech transcription", "/chat/completions": "Text processing",
                  "/models": "Provider validation"}.get(path, "Provider request")
         if status == 401:
             message = f"{stage}: API key rejected. Check the configured key."
         elif status == 403:
-            if "error code: 1010" in raw_error.lower():
-                message = f"{stage}: the provider blocked the HTTP client (403/1010)."
-            elif code == "permissions_error":
+            if code == "permissions_error":
                 message = f"{stage}: the selected model is restricted (403). Check provider model permissions."
             else:
                 message = f"{stage}: access forbidden (403). Check the API key and model permissions."

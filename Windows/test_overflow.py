@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 from context import Snapshot
 import overflow
-from pipeline import COOLDOWNS, process_text, speech_to_text
-from provider import ProviderError, cleanup, transcribe
+from pipeline import COOLDOWNS, process_audio, process_text, speech_to_text
+from provider import BASE_URL, ProviderError, cleanup, network_block, transcribe
 from settings import Settings
 
 ACCOUNT = "0123456789abcdef" * 2
@@ -69,6 +69,16 @@ class OverflowTests(unittest.TestCase):
         with patch("pipeline.cleanup", side_effect=ProviderError("unusable answer")) as ask:
             self.assertEqual(process_text("clean", Settings(), "groq-key", nearby, "Global", spares=self.spares).text, "clean")
         self.assertEqual([call.args[1] for call in ask.call_args_list], ["groq-key", "groq-key"])
+
+    def test_a_typewriter_page_is_never_laid_out_by_a_spare(self):
+        def hear(_audio, _key, url, *_args, **_options):
+            if url == BASE_URL:
+                raise network_block(url)
+            return "synthetic words"
+        with patch("pipeline.transcribe", side_effect=hear), patch("pipeline.compose", return_value=[]) as compose:
+            process_audio(AUDIO, Settings(), "groq-key", "groq-key", Snapshot(), "Global", typewriter=True, spares=self.spares)
+        _, settings, key = compose.call_args.args
+        self.assertEqual((settings.cleanup_url, key), (BASE_URL, "groq-key"))
 
     def test_cloudflare_speech_request_and_answer(self):
         service = self.spares[0]

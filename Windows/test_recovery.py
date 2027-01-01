@@ -16,7 +16,8 @@ import windows_input
 from audio import Capture, Microphone
 from context import Snapshot
 from pipeline import COOLDOWNS, Result
-from provider import ProviderError
+from provider import BASE_URL, ProviderError, network_block
+from routing import RunningApp
 from settings import Settings
 
 SPEECH = b"\x10\x20" * 8000  # Half a second at 16 kHz
@@ -65,7 +66,8 @@ class Harness(unittest.TestCase):
         for patcher in (patch.object(app, "modifiers_released", return_value=True),
                         patch.object(app, "focused_target", side_effect=lambda: self.target),
                         patch.object(app, "window_metadata", return_value=("notepad", "Untitled")),
-                        patch.object(app, "running_apps", return_value=[]),
+                        patch.object(app, "running_apps", return_value=[]), patch.object(app, "runs_elevated", return_value=False),
+                        patch.object(app, "GLANCE", .4),  # A busy test computer still gets every answer in time.
                         patch.object(app, "strayed", side_effect=lambda snapshot: bool(snapshot.target) and snapshot.target != self.target),
                         patch.object(app, "insertion_target", side_effect=lambda *_: self.target),
                         patch.object(app, "type_text", side_effect=lambda text, target: bool(target) and not self.typed.append((text, target)))):
@@ -146,6 +148,39 @@ class LiveWordsTests(Harness):
         self.app.tabs.select.assert_called_with("advanced")
 
 
+class HistoryTests(Harness):
+    def test_the_text_comes_before_the_history_even_when_it_has_to_wait(self):
+        order, held = [], [True]
+        self.app.clipboard.paste.side_effect = lambda *_: order.append("text") or True
+        self.app.runlog.put.side_effect = lambda run: order.append(run.text)
+        self.record()
+        with patch("pipeline.transcribe", return_value="some words"), patch("pipeline.cleanup", return_value="Some words."), \
+                patch.object(app, "modifiers_released", side_effect=lambda: not held[0]):
+            self.app.finish()
+            self.settle()
+            self.assertEqual(order, [])
+            held[0] = False
+            call = self.app.root.after.call_args.args
+            call[1](*call[2:])
+        self.app.pump()
+        self.assertEqual(order, ["text", "Some words."])
+
+    def test_a_run_is_saved_when_dictation_or_insertion_fails(self):
+        for failing in ({"pipeline.transcribe": ProviderError("synthetic outage")}, {"app.Notype.place_text": RuntimeError("synthetic")}):
+            self.app.runlog.put.reset_mock()
+            self.record()
+            with patch("pipeline.transcribe", return_value="x"), patch("pipeline.cleanup", return_value="X."):
+                name, error = next(iter(failing.items()))
+                with patch(name, side_effect=error):
+                    self.app.finish()
+                    try:
+                        self.settle()
+                    except RuntimeError:
+                        pass
+            self.app.pump()
+            self.app.runlog.put.assert_called_once()
+
+
 class RetryTests(Harness):
     def test_failed_dictation_is_retried_with_paste_again(self):
         self.record()
@@ -163,6 +198,19 @@ class RetryTests(Harness):
         self.assertIn(SPEECH, transcribe.call_args.args[0])
         self.assertEqual(self.typed, [("All of my words.", HERE)])
         self.assertIsNone(self.app.waiting)
+
+    def test_the_notice_and_the_status_give_the_real_reason(self):
+        for error, title in ((network_block(BASE_URL), "Groq blocks this network. Turn off any VPN"),
+                             (ProviderError("rejected", 401), "API key rejected, but your words are safe")):
+            COOLDOWNS.clear()
+            self.record()
+            with patch("pipeline.transcribe", side_effect=error):
+                self.app.finish()
+                self.settle()
+            self.assertEqual(self.notices()[-1], (title, "Ctrl+Alt+V tries again"))
+            self.assertIn(str(error), self.app.detail.set.call_args.args[0])
+            self.assertIsNotNone(self.app.waiting)
+        self.assertEqual(self.typed, [])
 
     def test_retry_obeys_the_wrong_window_check(self):
         self.record()
@@ -563,6 +611,473 @@ class SpeedTests(Harness):
                 self.assertEqual((app.type_text.call_count, self.typed), (typed, [("Some words.", HERE)]))
 
 
+class Pressing(Harness):
+    """Dictations that begin with the shortcut, with a microphone, a field and senders that are all simulated."""
+
+    def setUp(self):
+        super().setUp()
+        self.answer, self.found = threading.Event(), Snapshot(HERE, (1,), confirmed=True)
+        self.addCleanup(self.answer.set)
+        self.app.desk, self.app.hold_binding, self.app.toggle_binding = SimpleNamespace(taker=None), None, None
+        self.app.keys[4].set("synthetic-key")
+        self.app.settings = Settings(voice_profile=False, learn_corrections=False, alert_sounds=False, context=True,
+                                     live_words="Google", transcription_url="http://127.0.0.1:9/v1", cleanup_url="http://127.0.0.1:9/v1")
+        self.senders = {}
+        for name in ("LiveWords", "AheadTranscriber", "RealtimeSession", "Draft", "ContextTask"):
+            patcher = patch.object(app, name)
+            self.senders[name] = patcher.start()
+            self.addCleanup(patcher.stop)
+        self.senders["AheadTranscriber"].return_value.finish.return_value = None
+        self.senders["Draft"].return_value.finish.return_value = None
+        self.senders["ContextTask"].return_value.resolve.side_effect = lambda: self.found
+        for patcher in (patch.object(app.CONNECTIONS, "warm"), patch.object(app, "capture", side_effect=self.capture),
+                        patch.object(self.app.microphone, "start", side_effect=self.microphone), patch.object(app, "FIELD_SECONDS", .2)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def capture(self, *_arguments, **_options):
+        self.answer.wait(5)
+        return self.found
+
+    def microphone(self, *_):
+        capture = self.app.microphone.capture = Capture(self.app.microphone, 16000, 10_000_000)
+        capture.chunks, capture.bytes_recorded = [SPEECH], len(SPEECH)
+        return capture
+
+    def checked(self):
+        """Let the program answer, and deliver its answer."""
+        self.answer.set()
+        for thread in threading.enumerate():
+            if thread.name == "Other programs":
+                thread.join(5)
+        self.app.pump()
+
+    def sent(self):
+        return [name for name, sender in self.senders.items() if sender.called]
+
+
+class FieldCheckTests(Pressing):
+    """The microphone never waits for another program, and nothing is sent before the field is known not to hold a password."""
+
+    def finish(self):
+        with patch("pipeline.transcribe", return_value="some words") as transcribe, patch("pipeline.cleanup", return_value="Some words."):
+            self.app.finish()
+            self.settle()
+        return transcribe
+
+    def test_the_microphone_starts_at_once_and_the_senders_after_the_check(self):
+        for streaming, senders in ((False, ["LiveWords", "AheadTranscriber", "Draft", "ContextTask"]),
+                                   (True, ["LiveWords", "RealtimeSession", "ContextTask"])):
+            with self.subTest(streaming=streaming):
+                self.answer.clear()
+                for sender in self.senders.values():
+                    sender.reset_mock()
+                self.app.settings.realtime_streaming = streaming
+                began = app.time.perf_counter()
+                self.app.start("toggle", HERE)
+                self.assertLess(app.time.perf_counter() - began, .05)
+                self.assertIsNotNone(self.app.recorder)
+                self.app.pump()
+                self.assertEqual(self.sent(), [])
+                app.CONNECTIONS.warm.assert_not_called()
+                self.checked()
+                self.assertEqual(self.sent(), senders)
+                self.app.cancel(quiet=True)
+                app.CONNECTIONS.warm.reset_mock()
+
+    def test_a_password_field_sends_nothing_and_forgets_the_audio(self):
+        self.found = Snapshot(HERE, (1,), password=True)
+        for moment in ("recording", "finished", "cancelled"):
+            with self.subTest(moment=moment):
+                self.answer.clear()
+                self.app.runlog.put.reset_mock()
+                self.app.settings.retain_audio = True
+                self.app.start("toggle", HERE)
+                recorder = self.app.recorder
+                if moment == "recording":
+                    self.checked()
+                    self.assertEqual(self.notices()[-1], ("This is a password field", "Dictation is off here"))
+                elif moment == "finished":
+                    threading.Timer(.05, self.answer.set).start()
+                    self.finish().assert_not_called()
+                    self.assertEqual(self.app.runlog.put.call_args.args[0].audio, "")
+                else:
+                    self.app.cancel()
+                    self.checked()
+                self.assertEqual((recorder.chunks, self.app.recorder, self.app.waiting, self.sent(), self.typed), ([], None, None, [], []))
+
+    def test_a_short_dictation_waits_for_the_check_and_keeps_its_context(self):
+        self.app.start("toggle", HERE)
+        threading.Timer(.05, self.answer.set).start()
+        self.finish().assert_called_once()
+        self.assertEqual((self.sent(), self.typed), (["ContextTask"], [("Some words.", HERE)]))
+
+    def test_an_unchecked_field_sends_nothing_until_it_is_checked(self):
+        self.app.settings.retain_audio = True
+        self.app.start("toggle", HERE)
+        self.finish().assert_not_called()
+        self.assertEqual(self.notices()[-1], ("Couldn't check that field, but your words are safe", "Ctrl+Alt+V tries again"))
+        self.assertEqual(self.app.runlog.put.call_args.args[0].audio, "")
+        # Another field of the same window says nothing about the one that was spoken into, so only the user can tell.
+        with patch.object(app, "capture", return_value=Snapshot(HERE, (55,), confirmed=True)) as look, \
+                patch("pipeline.transcribe", return_value="some words") as transcribe, patch("pipeline.cleanup", return_value="Some words."):
+            for answer, typed in ((False, []), (True, [("Some words.", HERE)])):
+                with patch.object(app.messagebox, "askyesno", return_value=answer) as question:
+                    self.app.paste_again()
+                    self.settle()
+                question.assert_called_once()
+                self.assertEqual((transcribe.called, self.typed), (answer, typed))
+        look.assert_not_called()
+
+    def test_a_late_password_answer_still_forgets_a_kept_recording(self):
+        self.found = Snapshot(HERE, (1,), password=True)
+        self.app.start("toggle", HERE)
+        self.finish().assert_not_called()
+        kept = self.app.waiting
+        self.checked()
+        self.assertEqual((self.app.waiting, kept.recorder.chunks), (None, []))
+
+    def test_the_live_words_switch_waits_for_the_check_too(self):
+        self.app.live_switch, self.app.options = Value(False), {"live_words": Value()}
+        self.app.save_now = lambda **changes: setattr(self.app, "settings", app.replace(self.app.settings, **changes))
+        self.app.start("toggle", HERE)
+        for on in (False, True):
+            self.app.live_switch.set(on)
+            self.app.switch_live_words()
+        self.assertEqual(self.sent(), [])
+        self.checked()
+        self.senders["LiveWords"].assert_called_once()
+
+
+class TalkAgainTests(Pressing):
+    """A press while the last words are still being written starts the next recording, and both texts arrive in the order spoken."""
+
+    def setUp(self):
+        super().setUp()
+        self.answer.set()
+        self.down, self.timers, self.words = True, [], iter(("first", "second", "third"))
+        self.app.settings = Settings(voice_profile=False, learn_corrections=False, alert_sounds=False, transcription_url="http://127.0.0.1:9/v1",
+                                     cleanup_url="http://127.0.0.1:9/v1")
+        self.app.shortcuts = {"hold": SimpleNamespace(key=1, pressed=lambda: self.down)}
+        self.app.root.after.side_effect = lambda _delay, work, *arguments: self.timers.append((work, arguments))
+        app.modifiers_released.side_effect = lambda: not self.down
+        for patcher in (patch("pipeline.transcribe", side_effect=lambda *_, **__: next(self.words)), patch.object(app, "PASTE_SECONDS", 0),
+                        patch("pipeline.cleanup", side_effect=lambda text, *_, **__: text.title() + ".")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_all(self, rounds=3):
+        for _ in range(rounds):
+            self.settle()
+            timers, self.timers = self.timers, []
+            for work, arguments in timers:
+                work(*arguments)
+        self.settle()
+
+    def press(self):
+        self.down = True
+        self.app.messages.put(("hold", self.target))
+        self.app.pump()
+        return self.app.recorder
+
+    def release(self):
+        self.down = False
+        self.app.pump()
+
+    def overlap(self):
+        """Say something, and press again before its text is there."""
+        self.press()
+        self.release()
+        self.assertIsNotNone(self.press())
+        self.run_all()
+        self.assertEqual(self.typed, [])  # It waits for the keys.
+
+    def test_both_texts_arrive_in_order_after_the_keys_are_released(self):
+        self.overlap()
+        self.run_all(40)  # However long the keys are held
+        self.app.overlay.finish.assert_not_called()  # The notch belongs to the recording.
+        self.assertEqual((self.typed, self.app.state), ([], "recording"))
+        self.release()
+        self.assertEqual(self.app.microphone.capture, None)
+        self.run_all()
+        self.assertEqual(self.typed, [("First.", HERE), ("Second.", HERE)])
+        self.assertEqual((self.app.processing, self.app.queued, self.app.last_text, self.notices()), (False, None, "Second.", []))
+        self.assertEqual([call.args[0].text for call in self.app.runlog.put.call_args_list], ["First.", "Second."])
+
+    def test_each_text_keeps_its_own_target(self):
+        self.press()
+        self.release()
+        self.target, self.found = ELSEWHERE, Snapshot(ELSEWHERE, (2,), confirmed=True)
+        self.press()
+        self.release()
+        self.run_all()
+        self.assertEqual(self.typed, [("Second.", ELSEWHERE)])
+        self.assertEqual(self.notices()[0][0], "You switched windows")
+        self.assertEqual([text for text, _ in self.app.history], ["Second.", "First."])
+
+    def test_a_notice_never_promises_a_text_that_a_newer_one_replaces(self):
+        pressed = threading.Event()
+        self.addCleanup(pressed.set)
+
+        def fail_first(*_, **__):
+            word = next(self.words)
+            if word == "first":
+                pressed.wait(5)
+                raise ProviderError("synthetic")
+            return word
+        self.press()
+        self.release()
+        self.target, self.found = ELSEWHERE, Snapshot(ELSEWHERE, (2,), confirmed=True)
+        self.press()
+        self.release()
+        self.run_all()
+        self.assertEqual(self.notices(), [("You switched windows", "Copy it from Notype")])
+        self.app.overlay.notices.clear()
+        self.words = iter(("first", "second"))
+        with patch("pipeline.transcribe", side_effect=fail_first):
+            self.press()
+            self.release()
+            self.press()
+            pressed.set()
+            self.run_all()
+            self.release()
+            self.run_all()
+        self.assertEqual(self.notices()[0][1], "Retry from the tray menu")
+
+    def test_a_text_for_another_app_waits_for_the_recording_and_the_next_finds_its_window(self):
+        slack, back = (7, 7), []
+        self.app.settings.voice_routing = True
+        self.app.shortcuts, self.down = {}, False
+        self.words = iter(("type hello there in slack", "second"))
+
+        def go(_app):
+            self.target = slack
+            return slack
+
+        def restore(window, _target):
+            back.append(window)
+            self.target = HERE
+        with patch.object(app, "running_apps", return_value=[RunningApp("slack", 7)]), patch.object(app, "activate_app", side_effect=go) as opened, \
+                patch.object(app, "restore_window", side_effect=restore):
+            self.app.toggle(HERE)
+            self.app.pump()
+            self.app.toggle(HERE)
+            self.app.toggle(HERE)
+            self.run_all(10)
+            opened.assert_not_called()
+            self.assertIsNotNone(self.app.recorder)
+            self.app.toggle(HERE)
+            self.run_all(6)
+        self.assertEqual((back, [target for _, target in self.typed]), ([HERE[0]], [slack, HERE]))
+
+    def test_the_moment_before_a_modifier_press_counts_belongs_to_the_new_recording(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        self.app.shortcuts = {"hold": SimpleNamespace(key=0, pressed=lambda: self.down)}
+
+        def start_second():
+            self.press()
+            timers, self.timers = self.timers, []
+            for work, arguments in timers:
+                work(*arguments)
+            self.release()
+            self.app.overlay.reset_mock()
+            self.press()
+            self.app.pending_start = "timer"  # As the window's own timer would be named
+            self.assertIsNotNone(self.app.armed)
+        with patch("pipeline.transcribe", side_effect=lambda *_, **__: gate.wait(5) and ""):
+            start_second()
+            self.app.cancel()  # Esc takes back the newest press only.
+            self.assertEqual((self.app.armed, self.app.pending_start, self.app.processing), (None, None, True))
+            self.app.overlay.reset_mock()
+            self.press()
+            gate.set()
+            self.settle()
+        self.app.overlay.finish.assert_not_called()
+        self.app.overlay.hide.assert_not_called()
+
+    def test_an_open_draft_never_replaces_a_dictation(self):
+        with patch.object(app, "Preview") as preview, patch.object(app, "activate_window"):
+            self.app.beside_overlay = None
+            self.app.act(SimpleNamespace(kind="write", text="draft"), Snapshot(HERE))
+            self.press()
+            self.release()
+            preview.call_args.args[4]("A draft.")
+            self.run_all(8)
+        self.assertEqual(self.typed, [("First.", HERE), ("A draft.", HERE)])
+
+    def test_escape_cancels_the_newest_and_the_first_still_arrives(self):
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                self.typed.clear()
+                self.words = iter(("first", "second"))
+                self.overlap()
+                if queued:
+                    self.release()
+                self.app.messages.put(("cancel", None))
+                self.app.pump()
+                self.assertEqual((self.app.recorder, self.app.queued, self.app.processing), (None, None, True))
+                self.down = False
+                self.run_all()
+                self.assertEqual(self.typed, [("First.", HERE)])
+                self.app.paste_again()  # As the notice said, this brings the cancelled one back.
+                self.run_all()
+                self.assertEqual(self.typed, [("First.", HERE), ("Second.", HERE)])
+
+    def test_when_the_first_fails_both_recordings_are_kept(self):
+        with patch("pipeline.transcribe", side_effect=ProviderError("synthetic outage")):
+            self.press()
+            self.release()
+            self.press()
+            self.run_all()
+            self.release()
+            self.run_all()
+        self.assertEqual(self.typed, [])
+        self.app.waiting.older.kept_at -= app.KEEP_SECONDS + 1
+        older = self.app.waiting.older
+        self.app.pump()
+        self.assertIsNone(self.app.waiting.older)  # Each is kept for ten minutes, no longer.
+        self.app.waiting.older = older
+        older.kept_at += app.KEEP_SECONDS + 1
+        for count in (1, 2):
+            self.app.retry_waiting()
+            self.run_all()
+            self.assertEqual(len(self.typed), count)
+        self.assertIsNone(self.app.waiting)
+
+    def test_a_press_that_cannot_follow_gets_a_notice_and_the_first_text_still_arrives(self):
+        for change in ("third", "original field"):
+            with self.subTest(change=change):
+                self.typed.clear()
+                self.words = iter(("first", "second"))
+                self.app.settings.original_field = change == "original field"
+                self.press()
+                self.release()
+                if change == "third":
+                    self.press()
+                    self.release()
+                self.app.overlay.notices.clear()
+                self.assertIsNone(self.press())
+                self.assertEqual(self.notices(), [("Still writing your last words", "Talk again in a moment")])
+                self.run_all(40)
+                self.assertEqual(self.typed, [])
+                self.down = False
+                self.run_all()
+                self.assertEqual([text for text, _ in self.typed], ["First.", "Second."][:2 if change == "third" else 1])
+
+    def test_the_second_text_gives_the_app_time_to_read_the_first(self):
+        self.overlap()
+        with patch.object(app, "PASTE_SECONDS", 60):
+            self.release()
+            self.run_all()
+            self.assertEqual(self.typed, [("First.", HERE)])
+        self.run_all()
+        self.assertEqual(self.typed, [("First.", HERE), ("Second.", HERE)])
+
+
+class AdministratorTests(Harness):
+    NOTICE = ("This app runs as administrator", "Notype can't type there")
+
+    def setUp(self):
+        super().setUp()
+        app.runs_elevated.side_effect = lambda target: target == ELSEWHERE
+
+    def test_the_user_hears_it_before_speaking(self):
+        self.target, self.app.shortcuts = ELSEWHERE, {}
+        with patch.object(self.app.microphone, "start") as start:
+            for press in (self.app.hold, self.app.toggle, self.app.ask, lambda target: self.app.rewrite(0, target)):
+                self.app.overlay.notices.clear()
+                press(ELSEWHERE)
+                self.assertEqual(self.notices(), [self.NOTICE])
+        start.assert_not_called()
+        app.runs_elevated.side_effect = lambda _target: None  # Unknown is treated as normal.
+        with patch.object(self.app, "start") as begun:
+            self.app.toggle(HERE)
+        begun.assert_called_once()
+
+    def test_text_is_kept_and_never_reported_as_inserted(self):
+        self.target, self.app.last_text = ELSEWHERE, "Some words."
+        with patch.object(app, "press_enter") as enter:
+            self.app.paste_again()
+            self.app.processing = True
+            self.app.insert(Result("", "", Snapshot(), submit=True))
+            self.app.processing = True
+            self.app.insert(Result("More words.", "", Snapshot(), submit=True))
+        enter.assert_not_called()
+        self.assertEqual((self.typed, self.app.last_text, self.app.processing), ([], "Some words.", False))
+        self.assertEqual(self.notices()[0], (self.NOTICE[0], "Copy it from the tray menu"))
+        self.assertIn("Copy latest transcript", self.app.detail.set.call_args.args[0])
+        self.assertNotIn(True, [call.args[0] for call in self.app.overlay.finish.call_args_list])
+        self.app.messages.put(("copy_latest", None))
+        self.app.pump()
+        self.app.root.clipboard_append.assert_called_with("Some words.")
+        self.target = HERE
+        self.app.paste_again()
+        self.assertEqual(self.typed, [("Some words.", HERE)])
+
+
+class SlowAppTests(Harness):
+    """A program that does not respond must never freeze Notype, and text goes only where nothing can have changed."""
+
+    def setUp(self):
+        super().setUp()
+        self.answer = threading.Event()
+        self.addCleanup(self.answer.set)
+        app.insertion_target.side_effect = lambda *_: self.answer.wait(5) and self.target
+        patcher = patch.object(app, "GLANCE", .03)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def dictate(self, submit=False, **snapshot):
+        self.record()
+        self.app.session.snapshot = Snapshot(HERE, (1,), **{"title": "Untitled", "confirmed": True, "native": object(), **snapshot})
+        self.app.settings.press_enter = submit
+        longest = [0]
+        with patch("pipeline.transcribe", return_value="some words" + " press enter" * submit), \
+                patch("pipeline.cleanup", return_value="Some words."), patch.object(app, "press_enter") as enter:
+            self.app.finish()
+            began = app.time.perf_counter()
+            self.settle()
+            longest.append(app.time.perf_counter() - began)
+            while self.app.processing:  # What the window's own timer would do
+                call = self.app.root.after.call_args.args
+                began = app.time.perf_counter()
+                call[1](*call[2:])
+                longest.append(app.time.perf_counter() - began)
+                app.time.sleep(.02)
+        self.assertLess(max(longest), .25)
+        enter.assert_not_called()
+
+    def test_text_is_inserted_only_when_nothing_changed_and_the_field_was_checked(self):
+        with patch.object(app, "PLACE_SECONDS", .6):
+            self.dictate()
+            self.assertEqual(self.typed, [("Some words.", HERE)])
+            self.dictate(submit=True)
+            self.assertEqual(len(self.typed), 2)
+            self.assertIn("Enter was not sent", self.app.detail.set.call_args.args[0])
+            self.typed.clear()
+            for changed in ({"confirmed": False}, {"title": "Another conversation"}, {"native": None}):
+                self.dictate(**changed)
+                self.assertEqual((self.typed, self.app.last_text), ([], "Some words."))
+                self.assertEqual(self.notices()[-1], ("The app isn't responding", "Ctrl+Alt+V inserts it here"))
+            self.target = ELSEWHERE
+            app.strayed.side_effect = lambda _: self.answer.wait(5)
+            self.dictate()
+            self.assertEqual(self.typed, [])
+
+    def test_a_slow_app_still_gets_text_that_is_pasted_again(self):
+        self.app.last_text = "Some words."
+        threading.Timer(.6, self.answer.set).start()
+        self.app.paste_again()
+        self.assertEqual(self.typed, [])
+        deadline = app.time.monotonic() + 5
+        while self.app.processing and app.time.monotonic() < deadline:
+            call = self.app.root.after.call_args.args
+            app.time.sleep(.04)
+            call[1](*call[2:])
+        self.assertEqual(self.typed, [("Some words.", HERE)])
+
+
 class RewriteTests(Harness):
     def rewrite(self, answer, selected="um the the plan", **window):
         with patch.object(app, "capture", return_value=Snapshot(HERE, (1,), selected=selected)), \
@@ -586,6 +1101,8 @@ class RewriteTests(Harness):
             changes.assert_not_called()
         self.assertEqual((self.typed, self.app.processing), ([], False))
         self.assertEqual(self.notices()[-1][0], "Your text is unchanged")
+        self.rewrite(network_block(BASE_URL))
+        self.assertEqual(self.notices()[-1], ("Your text is unchanged", "Groq blocks this network"))
 
     def test_nothing_is_sent_without_a_selection_or_in_a_terminal(self):
         for cleanup, _ in (self.rewrite("x", selected=""), self.rewrite("x", app="WindowsTerminal")):

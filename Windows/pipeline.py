@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from concurrent.futures import TimeoutError as StillWaiting
 import threading
 import time
+from urllib.parse import urlsplit
 
 from ahead import split
 import assistant
@@ -14,7 +15,7 @@ from languages import better, listed
 from letters import block_text, compose
 from overflow import UPLOAD
 from prompts import tone
-from provider import BASE_URL, ProviderError, cleanup, summarize_context, transcribe
+from provider import BASE_URL, ProviderError, cleanup, network_block, summarize_context, transcribe
 from routing import Route, fill_snippets, hold_snippets, macro_text, route_transcript, split_submit
 from settings import OLD_LEVELS
 from transcript import wants_strong_prompt
@@ -22,14 +23,19 @@ from transcript import wants_strong_prompt
 CONTEXT_WAIT = .25  # Seconds to wait for a screenshot summary once the speech is transcribed.
 VOCABULARY_SENT = 300  # The newest terms. The whole list is still applied on this PC, whatever its length.
 SPARE_MODELS = {"whisper-large-v3": "whisper-large-v3-turbo", "whisper-large-v3-turbo": "whisper-large-v3"}  # Groq limits each by itself.
-COOLDOWNS = {}
+COOLDOWNS = {}  # (address, model), or (host, None) for a host that refuses this network, to the time it is asked first again.
 COOLDOWN_LOCK = threading.Lock()
+ADD_A_SPARE = "You can add a free Cloudflare or Google key in Providers as a backup."
+
+
+def host(base):
+    return urlsplit(base).netloc
 
 
 def resting(base, model):
     """Seconds until a service that was down or over its limit is asked first again."""
     with COOLDOWN_LOCK:
-        return max(0, COOLDOWNS.get((base, model), 0) - time.monotonic())
+        return max(0, max(COOLDOWNS.get(name, 0) for name in ((base, model), (host(base), None))) - time.monotonic())
 
 
 def cooling_down(base, model):
@@ -38,12 +44,29 @@ def cooling_down(base, model):
 
 def cool_down(base, model, error):
     with COOLDOWN_LOCK:
-        COOLDOWNS[base, model] = time.monotonic() + error.retry_after
+        COOLDOWNS[(host(base), None) if error.blocked else (base, model)] = time.monotonic() + error.retry_after
 
 
 def remember_rate_limit(base, model, error):
-    if error.status == 429:
+    if error.status == 429 or error.blocked:
         cool_down(base, model, error)
+
+
+def blocked(base):
+    return resting(base, None) > 0
+
+
+def reached(base):
+    """The host answered, so it does not refuse this network any more."""
+    with COOLDOWN_LOCK:
+        COOLDOWNS.pop((host(base), None), None)
+
+
+def advise(error, spares):
+    """Say how to avoid the next failure when this network is refused and no spare service is set up."""
+    if not error.blocked or spares:
+        return error
+    return ProviderError(f"{error} {ADD_A_SPARE}", error.status, error.retry_after, error.blocked)
 
 
 @dataclass(frozen=True)
@@ -64,8 +87,8 @@ class Result:
 
 
 class PipelineFailure(ProviderError):
-    def __init__(self, message, raw):
-        super().__init__(message)
+    def __init__(self, message, raw, cause=None):
+        super().__init__(message, *(cause.status, cause.retry_after, cause.blocked) if cause else ())
         self.raw = raw
 
 
@@ -96,20 +119,26 @@ def speech_to_text(audio, settings, key, previous="", backup_key="", spares=()):
         services.append((BASE_URL, SPARE_MODELS[settings.transcription_model], key))
     services += [(spare.speech_url, spare.speech_model, spare.key) for spare in spares]
     services.sort(key=lambda service: resting(*service[:2]))
-    failure = None
+    failure, refused = None, set()
     for position, (url, model, secret) in enumerate(services):
+        if host(url) in refused:
+            continue  # It refuses this network, so its other models would fail too.
         waiting = min(120, patience) if position < len(services) - 1 else max(60, patience)
         try:
-            return in_a_spoken_language(audio, secret, url, model, listed(settings.languages), hint, waiting)
+            text = in_a_spoken_language(audio, secret, url, model, listed(settings.languages), hint, waiting)
+            reached(url)
+            return text
         except ProviderError as error:
             if (url, model) == main:
                 if len(services) == 1 or not error.unavailable:
-                    raise
+                    raise advise(error, spares)
                 failure = error
+            if error.blocked:
+                refused.add(host(url))
             if error.unavailable:
                 cool_down(url, model, error)
             failure = failure or error
-    raise failure
+    raise advise(failure, spares)
 
 
 def in_a_spoken_language(audio, key, url, model, spoken, hint, timeout):
@@ -133,7 +162,7 @@ def process_request(audio, settings, speech_key, cleanup_key, snapshot, realtime
     try:
         return raw, assistant.decide(raw, settings, cleanup_key, snapshot) if raw else None
     except ProviderError as error:
-        raise PipelineFailure(str(error), raw) from None
+        raise PipelineFailure(str(error), raw, error) from None
 
 
 def process_audio(audio, settings, speech_key, cleanup_key, snapshot, preference, apps=(), realtime_text=None,
@@ -216,6 +245,8 @@ def process_text(raw, settings, key, snapshot, preference, apps=(), spares=(), b
             if position >= len(models) and last_error and not last_error.unavailable:
                 break  # The user's own service answered; its refusal is no reason to ask everyone else.
             if len(choices) > 1 and cooling_down(url, model):
+                if blocked(url):
+                    last_error = last_error or network_block(url)
                 continue
             if model.startswith("gemini"):
                 arguments["context"] = ""  # Other people's words on screen stay out of a service that may keep them.
@@ -226,6 +257,7 @@ def process_text(raw, settings, key, snapshot, preference, apps=(), spares=(), b
                     if error.status is not None or not arguments.pop("strong", None):
                         raise
                     cleaned = cleanup(text, secret, url, model, **arguments)  # The rewrite was unusable, so only tidy it up.
+                reached(url)
                 if not edit:
                     cleaned = fill_snippets(filenames.apply(dictionary.apply(cleaned, settings.vocabulary), files), held)
                     if cleaned is None:
@@ -237,8 +269,10 @@ def process_text(raw, settings, key, snapshot, preference, apps=(), spares=(), b
             except ProviderError as error:
                 last_error = error
                 remember_rate_limit(url, model, error)
+        last_error = last_error and advise(last_error, spares)
         if edit:
-            raise PipelineFailure("Edit failed. Your selected text was left intact.", raw) from None
+            reason = f" {last_error}" if last_error and last_error.blocked else ""
+            raise PipelineFailure("Edit failed. Your selected text was left intact." + reason, raw, last_error) from None
         warning += f"Cleanup unavailable; raw transcription used. {last_error or 'Models are cooling down.'} "
         return Result(spoken if held else text, raw, snapshot, warning, edit, settings.original_field, route, submit, spoken=spoken,
                       uncleaned=True)
